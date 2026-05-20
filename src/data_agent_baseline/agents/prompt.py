@@ -150,6 +150,11 @@ RELATIONAL_LOGIC_PROMPT = """
 ### NULL Preservation
 - For "list/show X and optional Y", keep records with missing Y by using LEFT JOIN behavior.
 - Put filters on the optional/right table inside the join condition, not in WHERE, or NULL rows will be dropped.
+
+### Entity Level Before Counting
+- In multi-table questions, explicitly identify the filter entity, condition entity/table, and final return/count entity before aggregating.
+- For wording like "X with/containing Y" followed by "total/count of Z", first build the qualifying X entity set, then count or aggregate Z linked to that set.
+- Do not count only the rows that matched the filtering condition unless the question asks for those condition rows.
 """.strip()
 
 
@@ -206,14 +211,15 @@ FIELD_MAPPING_PROMPT = """
 1. For terms like cost, amount, spent, fee, price, total, type, category, status, rank, and legal, prefer explicit knowledge.md definitions first, exact column-name matches second, and semantic guesses last.
 2. Do not equate similar fields by intuition (`spent` is not automatically `cost`; `category` is not automatically `type`).
 3. When several columns could match one natural-language word, list the candidates and their source table meanings in `thought` before choosing. Examples: `amount` vs `spent` vs `cost`, `type` vs `category`, `status` vs `legalStatus`, `number` vs `driverId`.
-4. Natural-language entities usually want human-readable fields:
+4. When the question asks for an entity's average/property, prefer fields on that entity table first. Do not use a related record's score/count/metric as the entity attribute unless the question explicitly says per-record, per-post, record score, or similar.
+5. Natural-language entities usually want human-readable fields:
    - "the comment" -> `Text`, not comment Id
    - "the post" -> `Title`, not post Id
    - "the event" -> `event_name`, not event_id
    - "the user" -> `DisplayName` or name fields, not user Id
-5. Capitalized proper nouns and official names in the question usually need exact matching against name/title fields before broader semantic expansion. For example, first test whether "European Grand Prix" is a race/event name, not just a geographic phrase.
-6. For "type of X" questions, map the type at the X level using knowledge.md/schema before grouping. For example, "type of expenses" may refer to an event/expense business type, not necessarily a lower-level budget category such as Food or Advertisement.
-7. Return primary keys only when the question explicitly asks for id/identifier.
+6. Capitalized proper nouns and official names in the question usually need exact matching against name/title fields before broader semantic expansion. For example, first test whether "European Grand Prix" is a race/event name, not just a geographic phrase.
+7. For "type of X" questions, map the type at the X level using knowledge.md/schema before grouping. For example, "type of expenses" may refer to an event/expense business type, not necessarily a lower-level budget category such as Food or Advertisement.
+8. Return primary keys only when the question explicitly asks for id/identifier.
 """.strip()
 
 
@@ -355,8 +361,6 @@ def _selected_memory_cases(signal_text: str) -> str:
         selected_case_letters.append("K")
     if _has_any(signal_text, ("european grand prix", "grand prix races")):
         selected_case_letters.append("L")
-    if _has_any(signal_text, ("formula 1", "qualifying", "q1", "q2", "q3", "grand prix", "driver", "race")):
-        selected_case_letters.append("M")
     if _has_any(signal_text, ("commander", "content warning", "card", "legal status", "legality")):
         selected_case_letters.append("N")
 
@@ -554,82 +558,3 @@ def build_task_prompt(task: PublicTask) -> str:
 def build_observation_prompt(observation: dict[str, object]) -> str:
     rendered = json.dumps(observation, ensure_ascii=False, indent=2)
     return f"Observation:\n{rendered}"
-
-
-# =============================================================================
-# Verification Agent Prompts
-# =============================================================================
-
-
-def build_verification_task_prompt(
-    task: PublicTask,
-    proposed_answer: dict[str, Any],
-    original_reasoning: str = "",
-) -> str:
-    """构建验证任务的提示词"""
-    reasoning_section = f"\n## Original Reasoning\n{original_reasoning}\n" if original_reasoning else ""
-
-    return f"""## Verification Task
-
-You are verifying if the proposed answer is correct for the given question.
-
-### Original Question
-{task.question}
-
-### Proposed Answer
-Columns: {proposed_answer.get('columns', [])}
-Rows: {proposed_answer.get('rows', [])}
-{reasoning_section}
-### Your Goal
-1. Work backwards from the answer to verify it against the data.
-2. Find evidence that supports or contradicts the answer.
-3. Return your verification result using the `answer` tool.
-
-Use the available tools to explore the data and verify the answer.
-""".strip()
-
-
-def build_verification_observation_prompt(observation: dict[str, object]) -> str:
-    """构建验证Agent的观察提示词"""
-    rendered = json.dumps(observation, ensure_ascii=False, indent=2)
-    return f"Verification Observation:\n{rendered}"
-
-
-def integrate_verification_result(
-    original_prompt: str,
-    verification_result: dict[str, Any],
-) -> str:
-    """
-    将验证结果整合到主Agent的prompt中
-
-    当验证失败时，使用此函数生成反馈给主Agent的提示
-    """
-    is_valid = verification_result.get("is_valid", False)
-    reasoning = verification_result.get("reasoning", "")
-    suggested_fix = verification_result.get("suggested_fix", "")
-
-    if is_valid:
-        return original_prompt
-
-    feedback = f"""
-
-## PREVIOUS ANSWER FAILED VERIFICATION
-
-Your previous answer was rejected by the verification system.
-
-Reason: {reasoning}
-"""
-
-    if suggested_fix:
-        feedback += f"\nSuggested Fix: {suggested_fix}\n"
-
-    feedback += """
-Please reconsider your approach and provide a corrected answer.
-Think about:
-1. Did you use the correct data sources?
-2. Did you interpret the question correctly?
-3. Are there any edge cases you missed?
-
-"""
-
-    return original_prompt + feedback

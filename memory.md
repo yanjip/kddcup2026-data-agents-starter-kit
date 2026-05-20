@@ -87,15 +87,15 @@
 
 ### Case I: Over-minimal output loses record identity (task_38/task_180)
 - Question: "List all the withdrawals in cash transactions..." / "Give their consumption status..."
-- WRONG: Returned only `amount` or only `Consumption`, losing the transaction/customer identity.
-- CORRECT: For transaction lists, include identifying transaction fields such as `trans_id`, `date`, `type`, `operation`, `amount`; for customer status lists, include `CustomerID` plus `Consumption`.
-- Lesson: Strict column matching does not mean deleting row identity. For list/show records matching conditions, keep the minimal identifying columns needed for the evaluator/user to know which record each value belongs to.
+- WRONG: Added helper/identity columns that the question did not explicitly request, or removed the only requested identifier/value.
+- CORRECT: Match the final output grain and columns to the question wording. If the question asks for a specific field such as an ID, status, country, element, or value, return that field only. Include extra identity/detail columns only when the question asks for records/details or when the requested answer would otherwise be ambiguous.
+- Lesson: Do not confuse computation columns with output columns. Use IDs, dates, account IDs, customer IDs, or helper fields internally, but do not submit them unless the question asks for them.
 
 ### Case J: Zero values wrongly dropped from averages (task_67)
 - Question: "What is the average weight of all female superheroes?"
 - WRONG result: 78.50694444444444 after excluding `weight_kg = 0` as invalid.
 - CORRECT result: 60.77956989247312 using the dataset values as recorded, including 0.
-- Lesson: Be suspicious of 0, but do not delete it from AVG/SUM/COUNT unless knowledge.md, schema notes, or the question says 0 is missing/invalid.
+- Lesson: Be suspicious of 0, but do not delete numeric 0 from AVG/SUM/COUNT unless knowledge.md, schema notes, or the question says 0 is missing/invalid. However, empty strings, NULL, missing cells, and non-numeric placeholders are not numeric 0; parse numeric fields with coercion and let true missing values stay missing.
 
 ### Case K: Unit price vs total price (task_180)
 - Question: "people who paid more than 29.00 per unit of product id No.5"
@@ -108,12 +108,6 @@
 - WRONG approach: Treated "European" as a geographic category and counted all races in European countries, giving 76/611 = 12.4386%.
 - CORRECT approach: Treat "European Grand Prix" as the exact race name first, then count Germany among those races, giving 12/23 = 52.1739%.
 - Lesson: Capitalized event/race/product names should be tested as exact names before semantic expansion.
-
-### Case M: Time string and source-field ambiguity (task_80/task_89)
-- Question: "What is his number of the driver who finished 0:01:54 in the Q3 of qualifying race No.903?"
-- WRONG approach: Treated `0:01:54` as a loose string clue, picked a nearby `q3` time by intuition, and returned a renamed column such as `driver_number`.
-- CORRECT approach: Parse time-like strings into seconds before comparing. If the question asks for `number`, return the original `number` field name. For any ambiguous fields such as `rank`, `position`, `status`, or `type`, inspect the schema/knowledge meaning before choosing rows.
-- Lesson: Time strings must be normalized before matching or nearest-time logic. Preserve exact requested/source field names such as `number`, and inspect ambiguous fields before choosing rows.
 
 ### Case N: Commander legality field mapping (task_420)
 - Question: "What percentage of cards with format commander and legal status do not have a content warning?"

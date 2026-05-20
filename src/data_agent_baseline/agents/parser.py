@@ -208,6 +208,33 @@ def _load_single_json_object(text: str) -> dict[str, object]:
     return payload
 
 
+def _normalize_action_input(action: str, action_input: object) -> dict[str, object]:
+    if isinstance(action_input, dict):
+        return action_input
+
+    if action_input is None:
+        return {}
+
+    if isinstance(action_input, str):
+        text = action_input.strip()
+        string_wrappers = {
+            "execute_python": "code",
+            "read_doc": "path",
+            "read_csv": "path",
+            "read_json": "path",
+            "inspect_sqlite_schema": "path",
+            "calculate_math": "expression",
+        }
+        wrapper_key = string_wrappers.get(action)
+        if wrapper_key is not None:
+            return {wrapper_key: text}
+
+    if isinstance(action_input, (int, float)) and action == "calculate_math":
+        return {"expression": str(action_input)}
+
+    raise ValueError("action_input must be a JSON object.")
+
+
 def parse_model_step(raw_response: str) -> ModelStep:
     normalized = _strip_json_fence(raw_response)
     sanitized = _sanitize_json_string(normalized)
@@ -230,8 +257,8 @@ def parse_model_step(raw_response: str) -> ModelStep:
         raise ValueError("Model response must contain an 'action' key.")
     if not isinstance(action, str) or not action.strip():
         raise ValueError("action must be a non-empty string.")
-    if not isinstance(action_input, dict):
-        raise ValueError("action_input must be a JSON object.")
+    action = action.strip()
+    action_input = _normalize_action_input(action, action_input)
 
     # ---- Tolerance fix: move stray tool params into action_input ----
     # LLM sometimes puts tool parameters (code, path, sql, max_depth, etc.)
