@@ -5,12 +5,12 @@ import logging
 from dataclasses import dataclass
 from typing import Any
 
+from data_agent_baseline.agents.context_compression import build_messages_with_compressed_steps
 from data_agent_baseline.agents.model import ModelAdapter, ModelMessage
 from data_agent_baseline.agents.parser import parse_model_step
 from data_agent_baseline.agents.prompt import (
     ORCHESTRATOR_RESPONSE_EXAMPLES,
     build_orchestrator_system_prompt,
-    build_observation_prompt,
     build_task_prompt,
 )
 from data_agent_baseline.agents.subagent import ForkRequest, ForkResult, SubAgent, SubAgentConfig
@@ -149,11 +149,7 @@ class OrchestratorAgent:
         messages = [ModelMessage(role="system", content=system_content)]
         messages.append(ModelMessage(role="user", content=build_task_prompt(task)))
 
-        for step in self._state.steps:
-            messages.append(ModelMessage(role="assistant", content=step.raw_response))
-            messages.append(
-                ModelMessage(role="user", content=build_observation_prompt(step.observation))
-            )
+        messages = build_messages_with_compressed_steps(messages, self._state.steps)
 
         if self._subagents:
             subagent_context = "\n\n## SubAgent Results (USE THESE for your final answer):\n"

@@ -4,10 +4,10 @@ import logging
 from dataclasses import dataclass, field
 from typing import Any
 
+from data_agent_baseline.agents.context_compression import build_messages_with_compressed_steps
 from data_agent_baseline.agents.model import ModelAdapter, ModelMessage
 from data_agent_baseline.agents.parser import parse_model_step
 from data_agent_baseline.agents.prompt import (
-    build_observation_prompt,
     build_subagent_system_prompt,
     build_task_prompt,
 )
@@ -259,12 +259,7 @@ class SubAgent:
 
         messages.append(ModelMessage(role="user", content=task_prompt))
 
-        # 添加历史步骤
-        for step in self.state.steps:
-            messages.append(ModelMessage(role="assistant", content=step.raw_response))
-            messages.append(ModelMessage(role="user", content=build_observation_prompt(step.observation)))
-
-        return messages
+        return build_messages_with_compressed_steps(messages, self.state.steps)
 
     async def run(self, task: PublicTask) -> ForkResult:
         self.sub_task = task

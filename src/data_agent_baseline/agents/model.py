@@ -25,6 +25,33 @@ class ModelStep:
     raw_response: str
 
 
+def estimate_tokens(text: str) -> float:
+    """Estimate token count from text length with a CJK-aware heuristic."""
+    tokens = 0.0
+    for ch in text:
+        if "\u4e00" <= ch <= "\u9fff":
+            tokens += 0.6
+        else:
+            tokens += 0.3
+    return tokens
+
+
+def truncate_text_from_start(text: str, max_tokens: float) -> str:
+    """Trim text from the start, preserving the most recent tail."""
+    tokens = 0.0
+    start = len(text)
+    for i in range(len(text) - 1, -1, -1):
+        ch = text[i]
+        if "\u4e00" <= ch <= "\u9fff":
+            tokens += 0.6
+        else:
+            tokens += 0.3
+        if tokens > max_tokens:
+            start = i + 1
+            break
+    return text[start:]
+
+
 class ModelAdapter(Protocol):
     async def complete(self, messages: list[ModelMessage]) -> str:
         raise NotImplementedError
@@ -120,29 +147,12 @@ class OpenAIModelAdapter:
     @staticmethod
     def _estimate_tokens(text: str) -> float:
         """基于字符数估算 token 数：中文字符≈0.6，其他字符≈0.3"""
-        tokens = 0.0
-        for ch in text:
-            if "\u4e00" <= ch <= "\u9fff":
-                tokens += 0.6
-            else:
-                tokens += 0.3
-        return tokens
+        return estimate_tokens(text)
 
     @staticmethod
     def _truncate_text(text: str, max_tokens: float) -> str:
         """从文本开头截断，保留尾部，使估算 token 不超过限制"""
-        tokens = 0.0
-        start = len(text)
-        for i in range(len(text) - 1, -1, -1):
-            ch = text[i]
-            if "\u4e00" <= ch <= "\u9fff":
-                tokens += 0.6
-            else:
-                tokens += 0.3
-            if tokens > max_tokens:
-                start = i + 1
-                break
-        return text[start:]
+        return truncate_text_from_start(text, max_tokens)
 
     def _truncate_messages(self, messages: list[ModelMessage]) -> list[ModelMessage]:
         """如果消息总长度超出限制，保留 system prompt 和最近的历史"""
