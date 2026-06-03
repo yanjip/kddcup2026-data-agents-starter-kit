@@ -63,6 +63,7 @@ OUTPUT_PROMPT = """
 10. For "tally", "summarize", "count by", "types/categories/elements", or similar wording, decide the output grain before answering: distinct values, counts per value, totals per value, or per-record details. Do not return per-record detail rows when the question asks for a category/element summary.
 11. Preserve source/schema column names for fields you actually return unless the question explicitly asks for a renamed label. Do not add filter/grouping fields to the final answer just because they were used to compute it.
 12. Before submitting, verify: only appropriate requested/identifying columns, no calculation-only columns, correct grouping column, exact task/schema column terminology, and nulls preserved as-is.
+13. When data has a Province/省份 column (provincial-level data), treat each province's record as an independent observation of the metric. "我国...的记录" (our country's records) with provincial data means return all province records AS-IS, NOT a national aggregate. Do NOT sum/average provinces unless the question explicitly says "全国总计" / "national total" / "sum across provinces".
 """.strip()
 
 
@@ -88,9 +89,11 @@ TABULAR_PROMPT = """
 1. Load headers and a sample before writing final filters.
 2. Use exact column names from the data or knowledge.md.
 3. For joins across files, verify key uniqueness and whether optional attributes need LEFT JOIN behavior.
-4. For counts and relationship tables, use `DISTINCT` or Python `set()` when duplicates are possible.
+4. For counts and relationship tables, use DISTINCT or Python `set()` when duplicates are possible.
 5. Print row counts after each major filter so unexpected empty or huge result sets are caught before answering.
 6. Do not compute final aggregates from previews, samples, truncated tool output, or default-limited query results. Load/query the full source data.
+7. IMPORTANT: When returning records as final answer, you MUST return ALL matching records, not just a sample or first few rows. Ensure the query or Python code collects and returns the complete result set.
+8. When using execute_python to query data, do NOT just print the first few rows. Instead, collect all results and format them properly in the answer.
 """.strip()
 
 
@@ -170,6 +173,8 @@ AGGREGATION_PROMPT = """
 7. For "how many times", "compared to", "more than", or similar multiplicative wording, compute both `A / B` and `(A - B) / B` when wording is ambiguous. Choose based on the exact phrase and knowledge.md, and print numerator/denominator before answering.
 8. If two plausible formulas exist, compute both, compare against the wording/knowledge.md, and explain the chosen one in `thought` before answering.
 9. Submit numeric answers with full precision from the computation. Do not round, truncate, or format percentages/ratios unless the question explicitly asks.
+10. When the question asks for "记录" (records), "list all", "show all records", "这些年的记录", or similar wording requesting raw/detail data, return the individual records AS-IS without any aggregation, grouping, or summing. Only aggregate when the question explicitly asks for "total", "sum", "average", "summary", "总计", "合计", "平均", "汇总", or similar aggregation keywords.
+11. CRITICAL - Do NOT sum/average across provinces to compute a "national" total when data has a Province column unless the question explicitly requests "全国总计" (national total) or "sum across all provinces". The question "我国第三产业国内生产总值这些年的记录" means return all individual province records of tertiary industry GDP - each province's record is already a record of China's GDP. Do NOT group by year and sum provinces; return each row as-is.
 """.strip()
 
 
@@ -478,6 +483,14 @@ You are a SubAgent responsible for executing a specific data analysis sub-task.
 3. Compute using tools, not mental math.
 4. Submit final results with the `answer` tool.
 5. You do NOT have `fork_subagent`; never delegate.
+
+## CRITICAL - Return Complete Results
+
+When collecting and returning data records as your final answer:
+- ALWAYS return ALL matching records, not just a sample or first few rows.
+- If you use `execute_python` to query data, collect the complete result set, don't just print the first few and return those.
+- If you use `execute_sql` or similar database tools, ensure you fetch all results (the default limit has been increased to handle this).
+- Check the total count of matching records and verify you've included all of them in your answer.
 
 {ANSWER_FORMAT_PROMPT}
 

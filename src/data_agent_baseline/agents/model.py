@@ -1,5 +1,7 @@
 from __future__ import annotations
-
+import base64
+import os
+from pathlib import Path
 import asyncio
 import logging
 import time
@@ -53,7 +55,15 @@ def truncate_text_from_start(text: str, max_tokens: float) -> str:
 
 
 class ModelAdapter(Protocol):
-    async def complete(self, messages: list[ModelMessage]) -> str:
+    async def complete(self, messages: list[ModelMessage], context_dir: Path | None = None) -> str:
+        raise NotImplementedError
+    
+    async def summarize_video(self, context_dir: Path) -> str | None:
+        """获取视频摘要，重点关注数值信息"""
+        raise NotImplementedError
+    
+    async def query_video(self, question: str, context_dir: Path) -> str | None:
+        """发送完整视频+问题，获取模型回答"""
         raise NotImplementedError
 
 
@@ -91,16 +101,154 @@ class OpenAIModelAdapter:
             await self._client.close()
             self._client = None
 
-    async def complete(self, messages: list[ModelMessage]) -> str:
+    def _find_and_encode_video(self, context_dir: Path) -> str | None:
+        """查找并编码视频文件"""
+        video_dir = context_dir / "video"
+        if not video_dir.exists() or not video_dir.is_dir():
+            return None
+        
+        video_extensions = [".mp4", ".avi", ".mov", ".mkv", ".webm"]
+        for ext in video_extensions:
+            video_files = list(video_dir.glob(f"*{ext}"))
+            if video_files:
+                video_path = video_files[0]
+                logger.info(f"Found video file: {video_path}")
+                video_b64 = base64.b64encode(video_path.read_bytes()).decode("utf-8")
+                logger.info(f"Video encoded, size: {len(video_b64)} chars")
+                return video_b64
+        return None
+
+    async def summarize_video(self, context_dir: Path, task_question: str) -> str | None:
+        """获取视频摘要，重点关注和任务相关的数值信息"""
+        video_b64 = self._find_and_encode_video(context_dir)
+        if not video_b64:
+            logger.info("No video found to summarize")
+            return None
+        
+        logger.info("Generating video summary...")
+        
+        # 构建只获取视频摘要的请求，加入任务问题
+        summary_prompt = f"""请详细分析这个视频，重点关注与以下任务相关的信息：
+
+任务问题：
+{task_question}
+
+请从视频中提取：
+1. 视频的整体内容概述
+2. 所有与任务相关的数值信息（包括数字、阈值、比例、准入条件等）
+3. 关键时间点或年份
+4. 重要的规则或条件
+
+请用清晰的结构化格式输出，重点突出所有与任务相关的数值信息。"""
+
+        max_retries = 5
+        for attempt in range(1, max_retries + 1):
+            try:
+                messages = [
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "video_url",
+                                "video_url": {
+                                    "url": f"data:video/mp4;base64,{video_b64}",
+                                },
+                            },
+                            {
+                                "type": "text",
+                                "text": summary_prompt,
+                            },
+                        ],
+                    }
+                ]
+                
+                response = await self.client.chat.completions.create(
+                    model=self.model,
+                    messages=messages,
+                    extra_body={"enable_thinking": True},
+                    temperature=0.0
+                )
+                
+                choices = response.choices or []
+                if choices and choices[0].message.content:
+                    summary = choices[0].message.content
+                    logger.info(f"Video summary generated, length: {len(summary)} chars")
+                    return summary
+                
+            except Exception as exc:
+                logger.warning(f"Video summary failed (attempt {attempt}/{max_retries}): {exc}")
+                if attempt < max_retries:
+                    await asyncio.sleep(2 * attempt)
+        
+        logger.error("Failed to generate video summary after multiple attempts")
+        return None
+
+    async def query_video(self, question: str, context_dir: Path) -> str | None:
+        """发送完整视频+问题，获取模型回答"""
+        video_b64 = self._find_and_encode_video(context_dir)
+        if not video_b64:
+            logger.info("No video found to query")
+            return None
+        
+        logger.info("Querying video with question...")
+        
+        max_retries = 5
+        for attempt in range(1, max_retries + 1):
+            try:
+                messages = [
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "video_url",
+                                "video_url": {
+                                    "url": f"data:video/mp4;base64,{video_b64}",
+                                },
+                            },
+                            {
+                                "type": "text",
+                                "text": question,
+                            },
+                        ],
+                    }
+                ]
+                
+                response = await self.client.chat.completions.create(
+                    model=self.model,
+                    messages=messages,
+                    extra_body={"enable_thinking": True},
+                    temperature=0.0
+                )
+                
+                choices = response.choices or []
+                if choices and choices[0].message.content:
+                    result = choices[0].message.content
+                    logger.info(f"Video query result, length: {len(result)} chars")
+                    return result
+                
+            except Exception as exc:
+                logger.warning(f"Video query failed (attempt {attempt}/{max_retries}): {exc}")
+                if attempt < max_retries:
+                    await asyncio.sleep(2 * attempt)
+        
+        logger.error("Failed to query video after multiple attempts")
+        return None
+
+    async def complete(self, messages: list[ModelMessage], context_dir: Path | None = None) -> str:
         messages = self._truncate_messages(messages)
         max_retries = 8
         last_exception = None
 
         for attempt in range(1, max_retries + 1):
             try:
+                # 简单构建消息列表
+                api_messages = []
+                for message in messages:
+                    api_messages.append({"role": message.role, "content": message.content})
+
                 response = await self.client.chat.completions.create(
                     model=self.model,
-                    messages=[{"role": message.role, "content": message.content} for message in messages],
+                    messages=api_messages,
                     extra_body={"enable_thinking": True},
                     temperature=self.temperature
                 )
@@ -207,8 +355,16 @@ class ScriptedModelAdapter:
     def __init__(self, responses: list[str]) -> None:
         self._responses = list(responses)
 
-    async def complete(self, messages: list[ModelMessage]) -> str:
-        del messages
+    async def complete(self, messages: list[ModelMessage], context_dir: Path | None = None) -> str:
+        del messages, context_dir
         if not self._responses:
             raise RuntimeError("No scripted model responses remaining.")
         return self._responses.pop(0)
+    
+    async def summarize_video(self, context_dir: Path, task_question: str) -> str | None:
+        del context_dir, task_question
+        return None
+    
+    async def query_video(self, question: str, context_dir: Path) -> str | None:
+        del question, context_dir
+        return None

@@ -17,17 +17,18 @@ def _task_number(task_id: str) -> int:
 
 def _load_task_record(task_json_path: Path) -> TaskRecord:
     payload = json.loads(task_json_path.read_text())
-    expected_keys = {"task_id", "difficulty", "question"}
+    required_keys = {"task_id", "question"}
     actual_keys = set(payload)
-    if actual_keys != expected_keys:
+    if not required_keys.issubset(actual_keys):
+        missing = required_keys - actual_keys
         raise ValueError(
-            f"Unexpected task.json keys for {task_json_path.parent.name}: "
-            f"expected {sorted(expected_keys)}, got {sorted(actual_keys)}"
+            f"Missing required keys in task.json for {task_json_path.parent.name}: "
+            f"missing {sorted(missing)}, got {sorted(actual_keys)}"
         )
 
     return TaskRecord(
         task_id=str(payload["task_id"]),
-        difficulty=str(payload["difficulty"]),
+        difficulty=str(payload.get("difficulty", "hard")),
         question=str(payload["question"]),
     )
 

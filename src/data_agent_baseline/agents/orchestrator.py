@@ -147,7 +147,32 @@ class OrchestratorAgent:
     def _build_messages(self, task: PublicTask) -> list[ModelMessage]:
         system_content = self._build_system_prompt(task)
         messages = [ModelMessage(role="system", content=system_content)]
-        messages.append(ModelMessage(role="user", content=build_task_prompt(task)))
+        
+        # 构建任务提示
+        task_prompt = build_task_prompt(task)
+        
+        # 如果有视频摘要，加进去
+        if hasattr(task, "_video_summary") and task._video_summary:
+            video_summary_section = f"""
+
+## Video Content Summary (IMPORTANT - READ THIS FIRST)
+{task._video_summary}
+
+CRITICAL REMINDER:
+- The video may show EXAMPLE CASES (boundary examples) to demonstrate the threshold/rule
+- DO NOT just return the example cases directly as your final answer
+- You MUST:
+  1. Extract the THRESHOLD/RULE from the video
+  2. Use available tools (list_context, read_csv, read_sqlite, etc.) to explore the provided data files
+  3. Apply the threshold/rule to the ACTUAL DATA in the files to find all matching records
+  4. Return the complete results from the actual data as your final answer
+- The video examples are NOT the complete answer - they are just for demonstration!
+
+Use the information above from the video to help answer the question.
+"""
+            task_prompt += video_summary_section
+        
+        messages.append(ModelMessage(role="user", content=task_prompt))
 
         messages = build_messages_with_compressed_steps(messages, self._state.steps)
 
@@ -229,6 +254,7 @@ class OrchestratorAgent:
             question=sub_task_question,
             context_dir=task.context_dir,
             difficulty=task.difficulty,
+            _video_summary=getattr(task, "_video_summary", None),  # Pass along video summary
         )
         return await subagent.run(sub_task)
 
@@ -298,19 +324,61 @@ class OrchestratorAgent:
         fork_subagent_used = False
         fork_reminder_count = 0  # 限制 fork_subagent 强制提醒次数，避免反复提醒浪费步骤
 
-        for step_index in range(1, self.config.max_main_steps + 1):
+        # 先获取视频摘要
+        video_summary = None
+        try:
+            video_summary = await self.model.summarize_video(task.context_dir, task.question)
+            if video_summary:
+                logger.info("Video summary obtained successfully")
+        except Exception as exc:
+            logger.warning(f"Failed to get video summary: {exc}")
+            video_summary = None
+
+        # 创建增强的任务对象，把视频摘要加进去
+        from types import SimpleNamespace
+        enhanced_task = SimpleNamespace(
+            task_id=task.task_id,
+            question=task.question,
+            context_dir=task.context_dir,
+            difficulty=task.difficulty,
+            _video_summary=video_summary,
+        )
+
+        # 如果有视频摘要，先记录为第一个 step 的 observation
+        current_step_index = 1
+        if video_summary:
+            logger.info("Recording video summary as first observation")
+            video_observation = {
+                "ok": True,
+                "tool": "video_summary",
+                "content": video_summary,
+            }
+            video_step_record = OrchestratorStepRecord(
+                step_index=current_step_index,
+                thought="Automatically obtained video summary from task context.",
+                action="video_summary",
+                action_input={},
+                raw_response=video_summary,
+                observation=video_observation,
+                ok=True,
+            )
+            self._state.steps.append(video_step_record)
+            current_step_index += 1
+
+        # 从 current_step_index 开始后续步骤
+        for step_index in range(current_step_index, self.config.max_main_steps + 1):
             # Add urgency reminder when approaching max steps (last 5 steps)
             remaining_steps = self.config.max_main_steps - step_index + 1
             if remaining_steps <= 8:
                 urgency_message = f"\n\n URGENT: You have only {remaining_steps} step(s) remaining out of {self.config.max_main_steps} total steps. You MUST submit your final answer using the 'answer' tool in the next step(s). If you do not submit an answer within the remaining steps, the task will fail."
-                messages = self._build_messages(task)
+                messages = self._build_messages(enhanced_task)
                 messages.append(ModelMessage(role="user", content=urgency_message))
             else:
-                messages = self._build_messages(task)
+                messages = self._build_messages(enhanced_task)
 
-            # 调用模型，捕获可能的连接错误
+            # 调用模型
             try:
-                raw_response = await self.model.complete(messages)
+                raw_response = await self.model.complete(messages, task.context_dir)
             except Exception as model_exc:
                 logger.error(f"Model request failed at step {step_index}: {model_exc}")
                 error_observation = {
@@ -409,6 +477,54 @@ class OrchestratorAgent:
                     )
                     self._state.steps.append(step_record)
                     continue
+                
+                # Handle query_video action internally
+                elif model_step.action == "query_video":
+                    question = model_step.action_input.get("question", "")
+                    if not question:
+                        observation = {
+                            "ok": False,
+                            "tool": "query_video",
+                            "error": "Missing 'question' parameter"
+                        }
+                    else:
+                        try:
+                            result = await self.model.query_video(question, task.context_dir)
+                            if result:
+                                observation = {
+                                    "ok": True,
+                                    "tool": "query_video",
+                                    "content": result
+                                }
+                            else:
+                                observation = {
+                                    "ok": False,
+                                    "tool": "query_video",
+                                    "error": "No video found or query failed"
+                                }
+                        except Exception as exc:
+                            logger.error(f"Query video failed: {exc}")
+                            observation = {
+                                "ok": False,
+                                "tool": "query_video",
+                                "error": f"Query failed: {exc}"
+                            }
+                    
+                    step_record = OrchestratorStepRecord(
+                        step_index=step_index,
+                        thought=model_step.thought,
+                        action=model_step.action,
+                        action_input=model_step.action_input,
+                        raw_response=raw_response,
+                        observation=observation,
+                        ok=observation.get("ok", False),
+                    )
+                    self._state.steps.append(step_record)
+                    
+                    # Add observation to messages
+                    obs_str = str(observation)
+                    messages.append(ModelMessage(role="user", content=f"Observation: {obs_str}"))
+                    continue
 
                 # Runtime enforcement: hard/extreme tasks MUST use fork_subagent (最多提醒1次)
                 if is_hard_or_extreme and not fork_subagent_used and fork_reminder_count < 1 and step_index >= 3:
@@ -425,7 +541,7 @@ class OrchestratorAgent:
                     messages.append(ModelMessage(role="user", content=forced_reminder))
 
                     # Re-generate response with the reminder
-                    raw_response = await self.model.complete(messages)
+                    raw_response = await self.model.complete(messages, task.context_dir)
                     try:
                         model_step = parse_model_step(raw_response)
                         if model_step.action == "fork_subagent":

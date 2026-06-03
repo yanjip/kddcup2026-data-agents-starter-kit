@@ -9,11 +9,17 @@ from data_agent_baseline.tools.filesystem import (
     read_csv_preview,
     read_doc_preview,
     read_json_preview,
+    read_pdf_preview,
     resolve_context_path,
+    save_parsed_pdf,
 )
 from data_agent_baseline.tools.math_calc import calculate as math_calculate
 from data_agent_baseline.tools.python_exec import execute_python_code
-from data_agent_baseline.tools.sqlite import execute_read_only_sql, inspect_sqlite_schema
+from data_agent_baseline.tools.sqlite import (
+    augment_sqlite_db,
+    execute_read_only_sql,
+    inspect_sqlite_schema,
+)
 
 EXECUTE_PYTHON_TIMEOUT_SECONDS = 30
 
@@ -59,16 +65,41 @@ def _read_doc(task: PublicTask, action_input: dict[str, Any]) -> ToolExecutionRe
     return ToolExecutionResult(ok=True, content=read_doc_preview(task, path, max_chars=max_chars))
 
 
+def _read_pdf(task: PublicTask, action_input: dict[str, Any]) -> ToolExecutionResult:
+    path = str(action_input["path"])
+    max_chars = int(action_input.get("max_chars", 10000))
+    return ToolExecutionResult(ok=True, content=read_pdf_preview(task, path, max_chars=max_chars))
+
+
+def _save_pdf_to_markdown(task: PublicTask, action_input: dict[str, Any]) -> ToolExecutionResult:
+    path = str(action_input["path"])
+    return ToolExecutionResult(ok=True, content=save_parsed_pdf(task, path))
+
+
 def _inspect_sqlite_schema(task: PublicTask, action_input: dict[str, Any]) -> ToolExecutionResult:
     path = resolve_context_path(task, str(action_input["path"]))
-    return ToolExecutionResult(ok=True, content=inspect_sqlite_schema(path))
+    db_rel_path = str(action_input["path"])
+
+    # Try to augment the database with CSV/JSON context files
+    try:
+        augmented_path = augment_sqlite_db(task.context_dir, db_rel_path, path)
+        return ToolExecutionResult(ok=True, content=inspect_sqlite_schema(augmented_path))
+    except Exception:
+        return ToolExecutionResult(ok=True, content=inspect_sqlite_schema(path))
 
 
 def _execute_context_sql(task: PublicTask, action_input: dict[str, Any]) -> ToolExecutionResult:
     path = resolve_context_path(task, str(action_input["path"]))
+    db_rel_path = str(action_input["path"])
     sql = str(action_input["sql"])
-    limit = int(action_input.get("limit", 200))
-    return ToolExecutionResult(ok=True, content=execute_read_only_sql(path, sql, limit=limit))
+    limit = int(action_input.get("limit", 10000))
+
+    # Try to augment the database with CSV/JSON context files
+    try:
+        augmented_path = augment_sqlite_db(task.context_dir, db_rel_path, path)
+        return ToolExecutionResult(ok=True, content=execute_read_only_sql(augmented_path, sql, limit=limit))
+    except Exception:
+        return ToolExecutionResult(ok=True, content=execute_read_only_sql(path, sql, limit=limit))
 
 
 def _execute_python(task: PublicTask, action_input: dict[str, Any]) -> ToolExecutionResult:
@@ -224,6 +255,31 @@ def create_default_tool_registry(include_fork_subagent: bool = True) -> ToolRegi
             description="Run a read-only SQL query against a sqlite/db file inside context.",
             input_schema={"path": "relative/path/to/file.sqlite", "sql": "SELECT ...", "limit": 200},
         ),
+        "execute_sqlite_query": ToolSpec(
+            name="execute_sqlite_query",
+            description="Run a read-only SQL query against a sqlite/db file inside context. Alias for execute_context_sql.",
+            input_schema={"path": "relative/path/to/file.sqlite", "sql": "SELECT ...", "limit": 200},
+        ),
+        "execute_sql": ToolSpec(
+            name="execute_sql",
+            description="Run a read-only SQL query against a sqlite/db file inside context. Alias for execute_context_sql.",
+            input_schema={"path": "relative/path/to/file.sqlite", "sql": "SELECT ...", "limit": 200},
+        ),
+        "query_sqlite": ToolSpec(
+            name="query_sqlite",
+            description="Run a read-only SQL query against a sqlite/db file inside context. Alias for execute_context_sql.",
+            input_schema={"path": "relative/path/to/file.sqlite", "sql": "SELECT ...", "limit": 200},
+        ),
+        "read_sqlite": ToolSpec(
+            name="read_sqlite",
+            description="Run a read-only SQL query against a sqlite/db file inside context. Alias for execute_context_sql.",
+            input_schema={"path": "relative/path/to/file.sqlite", "sql": "SELECT ...", "limit": 200},
+        ),
+        "query_video": ToolSpec(
+            name="query_video",
+            description="Query the video content with a specific question. This will send the full video to the model to answer your question. Use this when the initial video summary doesn't have enough details.",
+            input_schema={"question": "What specific information do you need from the video?"},
+        ),
         "execute_python": ToolSpec(
             name="execute_python",
             description=(
@@ -260,6 +316,16 @@ def create_default_tool_registry(include_fork_subagent: bool = True) -> ToolRegi
             description="Read a preview of a JSON file inside context.",
             input_schema={"path": "relative/path/to/file.json", "max_chars": 10000},
         ),
+        "read_pdf": ToolSpec(
+            name="read_pdf",
+            description="Read a preview of a PDF file inside context, parsed as markdown.",
+            input_schema={"path": "relative/path/to/file.pdf", "max_chars": 10000},
+        ),
+        "save_pdf_to_markdown": ToolSpec(
+            name="save_pdf_to_markdown",
+            description="Parse a PDF file and save it as a markdown file in the same directory.",
+            input_schema={"path": "relative/path/to/file.pdf"},
+        ),
     }
     
     # Only include fork_subagent in specs if requested (for Orchestrator, not SubAgents)
@@ -278,11 +344,17 @@ def create_default_tool_registry(include_fork_subagent: bool = True) -> ToolRegi
         "answer": _answer,
         "calculate_math": _calculate_math,
         "execute_context_sql": _execute_context_sql,
+        "execute_sqlite_query": _execute_context_sql,
+        "execute_sql": _execute_context_sql,
+        "query_sqlite": _execute_context_sql,
+        "read_sqlite": _execute_context_sql,
         "execute_python": _execute_python,
         "inspect_sqlite_schema": _inspect_sqlite_schema,
         "list_context": _list_context,
         "read_csv": _read_csv,
         "read_doc": _read_doc,
         "read_json": _read_json,
+        "read_pdf": _read_pdf,
+        "save_pdf_to_markdown": _save_pdf_to_markdown,
     }
     return ToolRegistry(specs=specs, handlers=handlers)

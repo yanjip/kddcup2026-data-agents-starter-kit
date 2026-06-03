@@ -257,6 +257,27 @@ class SubAgent:
 
             task_prompt += schema_info
 
+        # 如果有视频摘要，加进去
+        if hasattr(task, "_video_summary") and task._video_summary:
+            video_summary_section = f"""
+
+## Video Content Summary (IMPORTANT - READ THIS FIRST)
+{task._video_summary}
+
+CRITICAL REMINDER:
+- The video may show EXAMPLE CASES (boundary examples) to demonstrate the threshold/rule
+- DO NOT just return the example cases directly as your final answer
+- You MUST:
+  1. Extract the THRESHOLD/RULE from the video
+  2. Use available tools (list_context, read_csv, read_sqlite, etc.) to explore the provided data files
+  3. Apply the threshold/rule to the ACTUAL DATA in the files to find all matching records
+  4. Return the complete results from the actual data as your final answer
+- The video examples are NOT the complete answer - they are just for demonstration!
+
+Use the information above from the video to help answer the question.
+"""
+            task_prompt += video_summary_section
+
         messages.append(ModelMessage(role="user", content=task_prompt))
 
         return build_messages_with_compressed_steps(messages, self.state.steps)
@@ -278,11 +299,62 @@ class SubAgent:
                 urgency_message = f"\n\n URGENT: You have only {remaining_steps} step(s) remaining out of {self.config.max_steps} total steps. You MUST submit your final answer using the 'answer' tool in the next step(s). If you do not submit an answer within the remaining steps, the task will fail."
                 messages.append(ModelMessage(role="user", content=urgency_message))
 
-            raw_response = await self.model.complete(messages)
+            raw_response = await self.model.complete(messages, task.context_dir)
 
             try:
                 model_step = parse_model_step(raw_response)
 
+                # Handle query_video action internally
+                if model_step.action == "query_video":
+                    question = model_step.action_input.get("question", "")
+                    if not question:
+                        observation = {
+                            "ok": False,
+                            "tool": "query_video",
+                            "error": "Missing 'question' parameter"
+                        }
+                        ok = False
+                    else:
+                        try:
+                            result = await self.model.query_video(question, task.context_dir)
+                            if result:
+                                observation = {
+                                    "ok": True,
+                                    "tool": "query_video",
+                                    "content": result
+                                }
+                                ok = True
+                            else:
+                                observation = {
+                                    "ok": False,
+                                    "tool": "query_video",
+                                    "error": "No video found or query failed"
+                                }
+                                ok = False
+                        except Exception as exc:
+                            logger.error(f"SubAgent query video failed: {exc}")
+                            observation = {
+                                "ok": False,
+                                "tool": "query_video",
+                                "error": f"Query failed: {exc}"
+                            }
+                            ok = False
+                    
+                    step_record = StepRecord(
+                        step_index=step_index,
+                        thought=model_step.thought,
+                        action=model_step.action,
+                        action_input=model_step.action_input,
+                        raw_response=raw_response,
+                        observation=observation,
+                        ok=ok,
+                    )
+                    self.state.steps.append(step_record)
+                    if not ok:
+                        self.state.failure_reason = observation.get("error", "Query video failed")
+                    continue
+                
+                # Handle regular tools
                 tool_result = self.tools.execute(task, model_step.action, model_step.action_input)
                 observation = {
                     "ok": tool_result.ok,

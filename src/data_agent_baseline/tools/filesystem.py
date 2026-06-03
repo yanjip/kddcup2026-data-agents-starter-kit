@@ -4,6 +4,8 @@ import csv
 import json
 from pathlib import Path
 
+import fitz
+
 from data_agent_baseline.benchmark.schema import PublicTask
 
 
@@ -90,4 +92,37 @@ def read_doc_preview(task: PublicTask, relative_path: str, *, max_chars: int = 4
         "path": relative_path,
         "preview": text[:max_chars],
         "truncated": len(text) > max_chars,
+    }
+
+
+def parse_pdf_to_markdown(path: Path) -> str:
+    doc = fitz.open(path)
+    markdown_parts = []
+    for page_num, page in enumerate(doc, 1):
+        text = page.get_text()
+        markdown_parts.append(f"## Page {page_num}\n\n{text}")
+    doc.close()
+    return "\n\n".join(markdown_parts)
+
+
+def save_parsed_pdf(task: PublicTask, relative_path: str) -> dict[str, object]:
+    path = resolve_context_path(task, relative_path)
+    markdown_content = parse_pdf_to_markdown(path)
+    output_path = path.with_suffix(".md")
+    output_path.write_text(markdown_content, encoding="utf-8")
+    return {
+        "original_path": relative_path,
+        "output_path": str(output_path.relative_to(task.context_dir)),
+        "page_count": len(fitz.open(path)),
+    }
+
+
+def read_pdf_preview(task: PublicTask, relative_path: str, *, max_chars: int = 10000) -> dict[str, object]:
+    path = resolve_context_path(task, relative_path)
+    markdown_content = parse_pdf_to_markdown(path)
+    return {
+        "path": relative_path,
+        "preview": markdown_content[:max_chars],
+        "truncated": len(markdown_content) > max_chars,
+        "page_count": len(fitz.open(path)),
     }
