@@ -71,6 +71,7 @@ def _read_captured_stream(path: Path) -> str:
 
 def _run_python_code(
     context_root: str,
+    output_dir: str,
     code: str,
     stdout_path: str,
     stderr_path: str,
@@ -80,13 +81,15 @@ def _run_python_code(
         "__builtins__": __builtins__,
         "__name__": "__main__",
         "context_root": context_root,
+        "output_dir": output_dir,
         "Path": Path,
     }
     resolved_stdout_path = Path(stdout_path)
     resolved_stderr_path = Path(stderr_path)
 
     try:
-        os.chdir(context_root)
+        # 在 output_dir 中运行代码
+        os.chdir(output_dir)
         with _capture_process_streams(resolved_stdout_path, resolved_stderr_path):
             exec(code, namespace, namespace)
         queue.put({"success": True})
@@ -100,7 +103,7 @@ def _run_python_code(
         )
 
 
-def execute_python_code(context_root: Path, code: str, *, timeout_seconds: int = 30) -> dict[str, Any]:
+def execute_python_code(context_root: Path, code: str, *, timeout_seconds: int = 30, output_dir: Path | None = None) -> dict[str, Any]:
     resolved_context_root = context_root.resolve()
     with tempfile.TemporaryDirectory() as temp_dir:
         stdout_path = Path(temp_dir) / "stdout.txt"
@@ -108,11 +111,19 @@ def execute_python_code(context_root: Path, code: str, *, timeout_seconds: int =
         stdout_path.write_text("")
         stderr_path.write_text("")
 
+        # 如果没有提供 output_dir，使用临时目录
+        if output_dir is None:
+            resolved_output_dir = Path(temp_dir)
+        else:
+            resolved_output_dir = output_dir.resolve()
+            resolved_output_dir.mkdir(parents=True, exist_ok=True)
+
         queue: multiprocessing.Queue[Any] = multiprocessing.Queue()
         process = multiprocessing.Process(
             target=_run_python_code,
             args=(
                 resolved_context_root.as_posix(),
+                resolved_output_dir.as_posix(),
                 code,
                 stdout_path.as_posix(),
                 stderr_path.as_posix(),

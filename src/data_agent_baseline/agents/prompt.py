@@ -51,19 +51,20 @@ CORE_PROMPT = """
 OUTPUT_PROMPT = """
 ## Final Output Discipline
 
-1. Before calling `answer`, decide the exact output columns requested by the question.
-2. Return only those requested columns. Do not include helper/debug columns such as IDs, dates, account IDs, balances, counts, or intermediate values unless explicitly asked.
+1. Before calling `answer`, identify and list the EXACT column names requested by the question. Only include columns explicitly mentioned in the question.
+2. CRITICAL: Return ONLY the explicitly requested columns. DO NOT include ANY extra columns such as IDs, dates, account IDs, balances, counts, intermediate values, or any other fields not directly mentioned in the question. For example, if the question asks for "批发零售贸易业和餐饮业数据", only return "WholesaleRetailTrade" and "FoodBeverage" columns, NO others.
 3. "List all X" means return only the X field, not the entire row.
 4. Multiple metrics usually belong horizontally in one row, not pivoted into multiple metric-name rows.
 5. For "how many" or simple count questions, return only the count column/value unless the question explicitly asks for a breakdown by category.
 6. If the question asks for "type of X and total value", group by the requested type level, not by lower-level descriptions unless explicitly asked.
 7. Keep null/empty optional attributes as null/empty; do not fill them from other columns.
 8. When asked for "full name" or similar combined attributes and the data has separate name fields, return individual components such as `first_name` and `last_name` as separate columns.
-9. For "list/show all records/transactions/people/customers/events that..." tasks, keep enough entity-identifying columns to identify each returned record, plus the requested value/status fields. Do not collapse a record list to only a bare amount/value if the row identity would be lost.
+9. For "list/show all records/transactions/people/customers/events that..." tasks, ONLY return the explicitly requested value/status fields. Do NOT add extra identifying columns unless the question explicitly asks for them.
 10. For "tally", "summarize", "count by", "types/categories/elements", or similar wording, decide the output grain before answering: distinct values, counts per value, totals per value, or per-record details. Do not return per-record detail rows when the question asks for a category/element summary.
 11. Preserve source/schema column names for fields you actually return unless the question explicitly asks for a renamed label. Do not add filter/grouping fields to the final answer just because they were used to compute it.
-12. Before submitting, verify: only appropriate requested/identifying columns, no calculation-only columns, correct grouping column, exact task/schema column terminology, and nulls preserved as-is.
+12. Before submitting, VERIFY: ONLY the explicitly requested columns are present, NO extra columns, correct grouping column, exact task/schema column terminology, and nulls preserved as-is.
 13. When data has a Province/省份 column (provincial-level data), treat each province's record as an independent observation of the metric. "我国...的记录" (our country's records) with provincial data means return all province records AS-IS, NOT a national aggregate. Do NOT sum/average provinces unless the question explicitly says "全国总计" / "national total" / "sum across provinces".
+14. If the question asks for "A和B" (A and B) or lists specific metrics, ONLY return those exact columns. For example, "展示批发零售贸易业和餐饮业数据" ONLY needs "WholesaleRetailTrade" and "FoodBeverage" columns.
 """.strip()
 
 
@@ -92,8 +93,10 @@ TABULAR_PROMPT = """
 4. For counts and relationship tables, use DISTINCT or Python `set()` when duplicates are possible.
 5. Print row counts after each major filter so unexpected empty or huge result sets are caught before answering.
 6. Do not compute final aggregates from previews, samples, truncated tool output, or default-limited query results. Load/query the full source data.
-7. IMPORTANT: When returning records as final answer, you MUST return ALL matching records, not just a sample or first few rows. Ensure the query or Python code collects and returns the complete result set.
-8. When using execute_python to query data, do NOT just print the first few rows. Instead, collect all results and format them properly in the answer.
+7. CRITICAL: When returning records as final answer, you MUST return ALL matching records, NOT just a sample or first few rows. ALWAYS collect and return the COMPLETE result set.
+8. When using execute_python to query data, do NOT just print the first few rows. ALWAYS collect ALL results and ensure the complete set is returned in the answer.
+9. CRITICAL: If your result set has 50 rows or more, FIRST use `save_result_to_file` to save the complete results to a CSV file, then use `answer` to submit. This ensures large datasets are preserved without truncation.
+10. EXTREMELY IMPORTANT: Before calling `answer`, verify you have included ALL matching records. Check the total count of records and confirm you are returning every single one, not just a subset.
 """.strip()
 
 
@@ -167,7 +170,7 @@ AGGREGATION_PROMPT = """
 1. Before dividing, print numerator and denominator separately.
 2. "How many times is A compared to B" means A / B, not B / A.
 3. For AVG/SUM/COUNT/ratio, print intermediate values and sanity-check the order of magnitude.
-4. Percentages must be between 0 and 100 unless the task explicitly asks for percent change that can exceed 100.
+4. Percentages must be between 0 and 50 unless the task explicitly asks for percent change that can exceed 50.
 5. Decide the aggregation grain: per row, per entity, per customer, per month, or whole dataset. Do not change grain silently.
 6. For "per unit" wording, compute or identify a unit price/rate such as total price divided by quantity/amount unless knowledge.md defines a different unit-price field.
 7. For "how many times", "compared to", "more than", or similar multiplicative wording, compute both `A / B` and `(A - B) / B` when wording is ambiguous. Choose based on the exact phrase and knowledge.md, and print numerator/denominator before answering.
@@ -491,6 +494,7 @@ When collecting and returning data records as your final answer:
 - If you use `execute_python` to query data, collect the complete result set, don't just print the first few and return those.
 - If you use `execute_sql` or similar database tools, ensure you fetch all results (the default limit has been increased to handle this).
 - Check the total count of matching records and verify you've included all of them in your answer.
+- If your result set has 50 rows or more, FIRST use `save_result_to_file` to save the complete results to a CSV file, then use `answer` to submit. This ensures large datasets are preserved without truncation.
 
 {ANSWER_FORMAT_PROMPT}
 

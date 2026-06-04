@@ -77,8 +77,30 @@ def _save_pdf_to_markdown(task: PublicTask, action_input: dict[str, Any]) -> Too
 
 
 def _inspect_sqlite_schema(task: PublicTask, action_input: dict[str, Any]) -> ToolExecutionResult:
-    path = resolve_context_path(task, str(action_input["path"]))
-    db_rel_path = str(action_input["path"])
+    from pathlib import Path
+    
+    # Check if path is provided
+    if "path" not in action_input or not action_input["path"]:
+        # Auto-detect sqlite file in context directory
+        context_dir = Path(task.context_dir)
+        sqlite_files = []
+        # Search for sqlite files recursively
+        sqlite_files.extend(context_dir.glob("**/*.db"))
+        sqlite_files.extend(context_dir.glob("**/*.sqlite"))
+        sqlite_files.extend(context_dir.glob("**/*.sqlite3"))
+        
+        if not sqlite_files:
+            return ToolExecutionResult(
+                ok=False,
+                content={"error": "No SQLite database file found in context directory. Please provide a 'path' parameter."}
+            )
+        
+        # Use the first found sqlite file
+        path = sqlite_files[0]
+        db_rel_path = str(path.relative_to(context_dir))
+    else:
+        path = resolve_context_path(task, str(action_input["path"]))
+        db_rel_path = str(action_input["path"])
 
     # Try to augment the database with CSV/JSON context files
     try:
@@ -89,8 +111,32 @@ def _inspect_sqlite_schema(task: PublicTask, action_input: dict[str, Any]) -> To
 
 
 def _execute_context_sql(task: PublicTask, action_input: dict[str, Any]) -> ToolExecutionResult:
-    path = resolve_context_path(task, str(action_input["path"]))
-    db_rel_path = str(action_input["path"])
+    from pathlib import Path
+    import glob
+    
+    # Check if path is provided
+    if "path" not in action_input or not action_input["path"]:
+        # Auto-detect sqlite file in context directory
+        context_dir = Path(task.context_dir)
+        sqlite_files = []
+        # Search for sqlite files recursively
+        sqlite_files.extend(context_dir.glob("**/*.db"))
+        sqlite_files.extend(context_dir.glob("**/*.sqlite"))
+        sqlite_files.extend(context_dir.glob("**/*.sqlite3"))
+        
+        if not sqlite_files:
+            return ToolExecutionResult(
+                ok=False,
+                content={"error": "No SQLite database file found in context directory. Please provide a 'path' parameter."}
+            )
+        
+        # Use the first found sqlite file
+        path = sqlite_files[0]
+        db_rel_path = str(path.relative_to(context_dir))
+    else:
+        path = resolve_context_path(task, str(action_input["path"]))
+        db_rel_path = str(action_input["path"])
+    
     sql = str(action_input["sql"])
     limit = int(action_input.get("limit", 10000))
 
@@ -114,10 +160,16 @@ def _execute_python(task: PublicTask, action_input: dict[str, Any]) -> ToolExecu
             },
         )
     code = str(action_input["code"])
+    # 获取 TASK_OUTPUT_DIR 环境变量
+    import os
+    from pathlib import Path
+    task_output_dir = os.environ.get('TASK_OUTPUT_DIR')
+    output_dir = Path(task_output_dir) if task_output_dir else None
     content = execute_python_code(
         context_root=task.context_dir,
         code=code,
         timeout_seconds=EXECUTE_PYTHON_TIMEOUT_SECONDS,
+        output_dir=output_dir,
     )
     return ToolExecutionResult(ok=bool(content.get("success")), content=content)
 
@@ -131,9 +183,75 @@ def _is_scalar_answer_value(value: Any) -> bool:
     return value is None or isinstance(value, (str, int, float, bool))
 
 
-def _normalize_answer_input(action_input: dict[str, Any]) -> tuple[list[str], list[list[Any]]]:
+def _normalize_answer_input(action_input: dict[str, Any], context_dir: Any = None) -> tuple[list[str], list[list[Any]]]:
     normalized = dict(action_input)
-
+    
+    # Check if input is a file path (CSV) - prioritize reading from file
+    file_path = normalized.get("path") or normalized.get("table_path") or normalized.get("csv_path")
+    has_file_path = file_path and isinstance(file_path, str)
+    if has_file_path:
+        try:
+            import csv
+            from pathlib import Path
+            resolved_path = None
+            
+            # Try multiple ways to resolve the path
+            possible_paths = []
+            if context_dir:
+                possible_paths.append(Path(str(context_dir)) / file_path)
+            possible_paths.append(Path(file_path))
+            
+            import logging
+            logger = logging.getLogger(__name__)
+            logger.info(f"Trying to read answer from path: {file_path}, possible locations: {possible_paths}")
+            
+            # Try each path
+            for candidate_path in possible_paths:
+                if candidate_path.exists():
+                    resolved_path = candidate_path
+                    logger.info(f"Found file at: {resolved_path}")
+                    break
+            
+            if resolved_path and resolved_path.exists():
+                columns = []
+                rows = []
+                with open(resolved_path, newline='', encoding='utf-8') as f:
+                    reader = csv.reader(f)
+                    first_row = True
+                    for row in reader:
+                        if first_row:
+                            columns = row
+                            first_row = False
+                        else:
+                            # Try to convert values to numbers if possible
+                            parsed_row = []
+                            for val in row:
+                                # Try to parse as float or int
+                                try:
+                                    if val and ('.' in val or 'e' in val.lower()):
+                                        parsed_row.append(float(val))
+                                    elif val:
+                                        parsed_row.append(int(val))
+                                    else:
+                                        parsed_row.append(None)
+                                except (ValueError, TypeError):
+                                    parsed_row.append(val if val else None)
+                            rows.append(parsed_row)
+                if columns and rows:
+                    logger.info(f"Successfully read {len(columns)} columns and {len(rows)} rows from file")
+                    return columns, rows
+                else:
+                    logger.error(f"File exists but is empty or has invalid format: {resolved_path}")
+                    raise ValueError(f"File {resolved_path} is empty or has invalid format")
+            else:
+                logger.error(f"Could not find file at path: {file_path}, tried: {possible_paths}")
+                raise FileNotFoundError(f"Could not find file at path: {file_path}, tried: {possible_paths}")
+        except Exception as e:
+            logger.exception(f"Error reading from CSV file {file_path}")
+            # If user explicitly provided a file path, don't fall back to other methods - fail fast
+            raise ValueError(f"Failed to read from file {file_path}: {str(e)}") from e
+    
+    # Proceed with other methods of getting answer data
     if "rows" not in normalized and "data" in normalized:
         normalized["rows"] = normalized["data"]
 
@@ -145,7 +263,7 @@ def _normalize_answer_input(action_input: dict[str, Any]) -> tuple[list[str], li
     for wrapper_key in ("output", "answer"):
         wrapped = normalized.get(wrapper_key)
         if isinstance(wrapped, dict):
-            return _normalize_answer_input(wrapped)
+            return _normalize_answer_input(wrapped, context_dir)
         if isinstance(wrapped, list):
             if wrapped and all(isinstance(item, dict) for item in wrapped):
                 inferred_columns: list[str] = []
@@ -178,8 +296,75 @@ def _normalize_answer_input(action_input: dict[str, Any]) -> tuple[list[str], li
     raise ValueError("answer.columns must be a non-empty list of strings.")
 
 
-def _answer(_: PublicTask, action_input: dict[str, Any]) -> ToolExecutionResult:
-    columns, rows = _normalize_answer_input(action_input)
+def _save_result_to_file(task: PublicTask, action_input: dict[str, Any]) -> ToolExecutionResult:
+    """Save a large result set to a CSV or JSON file in the task directory."""
+    columns = action_input.get("columns", [])
+    rows = action_input.get("rows", [])
+    file_format = action_input.get("format", "csv").lower()
+    filename = action_input.get("filename", None)
+    
+    if not isinstance(columns, list) or not columns:
+        raise ValueError("columns must be a non-empty list of strings.")
+    if not isinstance(rows, list):
+        raise ValueError("rows must be a list.")
+    
+    # Generate a unique filename if not provided
+    if filename is None:
+        import uuid
+        filename = f"subagent_result_{uuid.uuid4().hex[:8]}.{file_format}"
+    
+    # Determine the output directory - use environment variable if available, else current working directory
+    import os
+    from pathlib import Path
+    task_output_dir = os.environ.get('TASK_OUTPUT_DIR')
+    if task_output_dir:
+        output_dir = Path(task_output_dir)
+    else:
+        output_dir = Path.cwd()
+    output_path = output_dir / filename
+    
+    try:
+        if file_format == "csv":
+            import csv
+            with open(output_path, "w", newline="", encoding="utf-8") as f:
+                writer = csv.writer(f)
+                writer.writerow(columns)
+                writer.writerows(rows)
+        elif file_format == "json":
+            import json
+            with open(output_path, "w", encoding="utf-8") as f:
+                json.dump({
+                    "columns": columns,
+                    "rows": rows
+                }, f, ensure_ascii=False, indent=2)
+        else:
+            raise ValueError(f"Unsupported format: {file_format}. Use 'csv' or 'json'.")
+        
+        return ToolExecutionResult(
+            ok=True,
+            content={
+                "status": "saved",
+                "file_path": str(output_path),
+                "file_name": filename,
+                "column_count": len(columns),
+                "row_count": len(rows),
+                "format": file_format
+            },
+            is_terminal=False
+        )
+    except Exception as e:
+        return ToolExecutionResult(
+            ok=False,
+            content={
+                "error": str(e),
+                "message": f"Failed to save result to file: {str(e)}"
+            },
+            is_terminal=False
+        )
+
+
+def _answer(task: PublicTask, action_input: dict[str, Any]) -> ToolExecutionResult:
+    columns, rows = _normalize_answer_input(action_input, task.context_dir)
     if not isinstance(columns, list) or not columns or not all(isinstance(item, str) for item in columns):
         raise ValueError("answer.columns must be a non-empty list of strings.")
     if not isinstance(rows, list):
@@ -237,9 +422,19 @@ def create_default_tool_registry(include_fork_subagent: bool = True) -> ToolRegi
             Should be False for SubAgents to prevent nested forking.
     """
     specs: dict[str, ToolSpec] = {
+        "save_result_to_file": ToolSpec(
+            name="save_result_to_file",
+            description="Save a large result set (over ~100 rows) to a CSV or JSON file. Use this before calling answer to avoid truncating results.",
+            input_schema={
+                "columns": ["column_name"],
+                "rows": [["value_1"]],
+                "format": "csv",  # or "json"
+                "filename": "optional_filename.csv"
+            },
+        ),
         "answer": ToolSpec(
             name="answer",
-            description="Submit the final answer table. This is the only valid terminating action.",
+            description="Submit the final answer table. This is the only valid terminating action. You can provide either: 1) Directly pass 'columns' and 'rows' data, or 2) Pass a file path using 'path', 'table_path', or 'csv_path' parameter to load from a CSV file.",
             input_schema={
                 "columns": ["column_name"],
                 "rows": [["value_1"]],
@@ -341,6 +536,7 @@ def create_default_tool_registry(include_fork_subagent: bool = True) -> ToolRegi
         )
     
     handlers = {
+        "save_result_to_file": _save_result_to_file,
         "answer": _answer,
         "calculate_math": _calculate_math,
         "execute_context_sql": _execute_context_sql,

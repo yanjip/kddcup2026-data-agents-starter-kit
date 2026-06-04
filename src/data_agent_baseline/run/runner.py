@@ -125,6 +125,7 @@ async def _run_single_task_core_async(
     config: AppConfig,
     model=None,
     tools: ToolRegistry | None = None,
+    task_output_dir: Path | None = None,
 ) -> dict[str, Any]:
     public_dataset = DABenchPublicDataset(config.dataset.root_path)
     task = public_dataset.get_task(task_id)
@@ -156,14 +157,29 @@ def _run_single_task_core(
     config: AppConfig,
     model=None,
     tools: ToolRegistry | None = None,
+    task_output_dir: Path | None = None,
 ) -> dict[str, Any]:
     """同步包装器，用于运行异步代码"""
-    return asyncio.run(_run_single_task_core_async(
-        task_id=task_id,
-        config=config,
-        model=model,
-        tools=tools,
-    ))
+    import os
+    original_cwd = os.getcwd()
+    original_env = os.environ.copy()
+    try:
+        if task_output_dir is not None:
+            task_output_dir.mkdir(parents=True, exist_ok=True)
+            os.chdir(str(task_output_dir))
+            # 设置环境变量，让工具知道当前的输出目录
+            os.environ['TASK_OUTPUT_DIR'] = str(task_output_dir)
+        return asyncio.run(_run_single_task_core_async(
+            task_id=task_id,
+            config=config,
+            model=model,
+            tools=tools,
+        ))
+    finally:
+        os.chdir(original_cwd)
+        # 恢复原始环境变量
+        os.environ.clear()
+        os.environ.update(original_env)
 
 
 def _run_single_task_in_subprocess(task_id: str, config: AppConfig, queue: multiprocessing.Queue[Any]) -> None:
@@ -258,8 +274,15 @@ def run_single_task(
 ) -> TaskRunArtifacts:
     started_at = perf_counter()
     try:
+        task_output_dir = run_output_dir / task_id
         # 对于单个任务，直接在主进程中运行（不使用子进程），便于调试和查看日志
-        run_result = _run_single_task_core(task_id=task_id, config=config, model=model, tools=tools)
+        run_result = _run_single_task_core(
+            task_id=task_id, 
+            config=config, 
+            model=model, 
+            tools=tools,
+            task_output_dir=task_output_dir
+        )
         run_result["e2e_elapsed_seconds"] = round(perf_counter() - started_at, 3)
     except Exception:
         import traceback

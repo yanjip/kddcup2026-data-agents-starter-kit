@@ -47,3 +47,4 @@ team1194_v*.tar.gz
 # Local data and evaluation results
 public/
 score/
+src/db/

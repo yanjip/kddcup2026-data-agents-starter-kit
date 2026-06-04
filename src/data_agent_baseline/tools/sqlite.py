@@ -232,8 +232,15 @@ def augment_sqlite_db(context_dir: Path, db_rel_path: str, db_abs_path: Path) ->
     if cache_key in _AUGMENTED_DB_CACHE:
         return _AUGMENTED_DB_CACHE[cache_key]
 
-    augmented_dir = Path(tempfile.mkdtemp(prefix="dabench_augmented_"))
-    augmented_path = augmented_dir / db_rel_path
+    # 在项目根目录创建 db 文件夹，用于统一存放临时数据库文件
+    project_root = Path(__file__).parent.parent.parent
+    augmented_dir = project_root / "db"
+    augmented_dir.mkdir(parents=True, exist_ok=True)
+    
+    # 使用临时文件夹名称的一部分来避免冲突
+    import uuid
+    temp_name = f"dabench_augmented_{uuid.uuid4().hex[:8]}"
+    augmented_path = augmented_dir / temp_name / db_rel_path
     augmented_path.parent.mkdir(parents=True, exist_ok=True)
 
     # Copy original DB to augmented location

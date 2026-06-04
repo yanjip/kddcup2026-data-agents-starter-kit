@@ -312,6 +312,15 @@ Use the information above from the video to help answer the question.
                 processed_results.append(result)
                 self._subagent_results[subagent_name] = result
                 logger.info(f"Subagent {subagent_name} completed: success={result.success}")
+                
+                # 检查子 agent 是否有有效的 answer，如果有并且我们还没有主 answer，保存它作为候选
+                if result.success and hasattr(result, 'result') and result.result:
+                    # 检查 result 是否是 AnswerTable 类型（或者有 columns/rows）
+                    result_obj = result.result
+                    if hasattr(result_obj, 'columns') and hasattr(result_obj, 'rows'):
+                        if self._state.answer is None:
+                            logger.info(f"Using answer from subagent {subagent_name} as candidate final answer")
+                            self._state.answer = result_obj
 
         return processed_results
 
@@ -594,7 +603,13 @@ Use the information above from the video to help answer the question.
                             {
                                 "subagent_name": r.subagent_name,
                                 "success": r.success,
-                                "result": str(r.result) if r.result else None,
+                                "result": r.result,
+                                # 如果 result 是 AnswerTable，显示更多详细信息
+                                "result_details": {
+                                    "is_answer_table": hasattr(r.result, 'columns') and hasattr(r.result, 'rows'),
+                                    "column_count": len(r.result.columns) if (hasattr(r.result, 'columns')) else None,
+                                    "row_count": len(r.result.rows) if (hasattr(r.result, 'rows')) else None
+                                } if hasattr(r, 'result') and r.result else None,
                                 "error": r.error,
                             }
                             for r in parallel_results
