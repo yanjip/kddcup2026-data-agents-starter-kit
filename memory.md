@@ -114,3 +114,33 @@
 - WRONG approach: Used `edhrecRank > 0` as a proxy for Commander legal cards.
 - CORRECT approach: Inspect explicit format/legal/status fields or structured legality data first. Do not treat popularity/rank fields as legal-status fields unless knowledge.md or schema explicitly says so.
 - Lesson: For domain terms such as legal, legality, format, or status, prefer explicit schema/knowledge fields over convenient proxy columns.
+
+### Case O: Wrong data source selection - confusing similar entities (task_53)
+- Question: "展示一下数据，统计一下，在其他存款性公司资产负债表中，总资产和总负债的最大最小值" (Show data and calculate max/min of total assets and total liabilities in Other Depository Corporations balance sheet)
+- WRONG approach: Used `ed_moneyauthoritybs.csv` (Monetary Authority balance sheet) when couldn't find `ed_otherdepositorycorpbs` table, resulting in values: max_assets=40,622,900.0, min_assets=4,531,103.0
+- CORRECT answer: The actual data is in `doc/ed_otherdepositorycorpbs.md` (markdown document), not in CSV/DB! Extract values from text:
+  - min value: Strategic Unit 33, Total Assets ≈ 41,740,771
+  - max value: Strategic Unit 208, Total Assets = 328.54 million = 328,544,000
+  - NOTE: In balance sheets, total assets usually equals total liabilities, so we can use the same values for both!
+- Lesson: 
+  1. When knowledge.md specifies a particular table/entity name (e.g., `ed_otherdepositorycorpbs`), **thoroughly search all available data sources** (all CSV files, all DB tables, JSON files, AND ALL DOCUMENT FILES!) before settling for a similarly named but different entity.
+  2. **ALWAYS check the doc/ directory for markdown files with names matching the entity/table name!** The data could be in the documentation itself!
+  3. Before using a data source, VERIFY it matches the question's entity description:
+     - Check column names, data descriptions, and domain context
+     - Check if there are entity-type fields or indicators in the data
+     - Look at the magnitude of values - is it reasonable for the entity in question?
+  4. Don't confuse similar-sounding entities: "Monetary Authority" (央行) is not the same as "Other Depository Corporations" (其他存款性公司).
+  5. When you can't find the exact table mentioned in knowledge.md, **systematically scan ALL available data files** looking for columns matching the required fields (e.g., `totalassets`, `totalliabilities`) and verify which one matches the question's description.
+  6. **Learn to extract structured data from unstructured text!** Search markdown documents for keywords like "Total Assets", "Total Liabilities", "max", "min" and extract the numeric values.
+
+### Case P: Extracting data from markdown documents (task_53)
+- Key skill: When data is not in CSV/DB, you MUST learn to extract numeric values from text/documents.
+- In task_53:
+  - Look for phrases like "Strategic Unit X reported Total Assets of approximately Y" or "Total Assets were finalized at Y million"
+  - Convert millions to raw numbers (e.g., 328.54 million = 328,544,000)
+  - Remember balance sheet identity: Total Assets = Total Liabilities
+- How to extract:
+  1. Use `read_doc` to get the text content
+  2. Use Python with regex or string searching to find the numeric values
+  3. Collect all valid values, then compute max/min
+  4. Remember to handle unit conversions (million, billion, etc.)

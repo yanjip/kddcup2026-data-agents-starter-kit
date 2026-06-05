@@ -106,13 +106,30 @@ def parse_pdf_to_markdown(path: Path) -> str:
 
 
 def save_parsed_pdf(task: PublicTask, relative_path: str) -> dict[str, object]:
+    import os
     path = resolve_context_path(task, relative_path)
     markdown_content = parse_pdf_to_markdown(path)
-    output_path = path.with_suffix(".md")
+    
+    # 确定输出目录
+    task_output_dir = os.environ.get('TASK_OUTPUT_DIR')
+    if task_output_dir:
+        output_dir = Path(task_output_dir)
+    else:
+        output_dir = Path.cwd()
+    
+    # 创建输出文件名
+    output_filename = Path(relative_path).with_suffix(".md").name
+    output_path = output_dir / output_filename
+    
+    # 确保输出目录存在
+    output_dir.mkdir(parents=True, exist_ok=True)
+    
     output_path.write_text(markdown_content, encoding="utf-8")
+    
     return {
         "original_path": relative_path,
-        "output_path": str(output_path.relative_to(task.context_dir)),
+        "output_path": str(output_path),
+        "output_filename": output_filename,
         "page_count": len(fitz.open(path)),
     }
 

@@ -518,7 +518,7 @@ def create_default_tool_registry(include_fork_subagent: bool = True) -> ToolRegi
         ),
         "save_pdf_to_markdown": ToolSpec(
             name="save_pdf_to_markdown",
-            description="Parse a PDF file and save it as a markdown file in the same directory.",
+            description="Parse a PDF file and save it as a markdown file in the task output directory.",
             input_schema={"path": "relative/path/to/file.pdf"},
         ),
     }

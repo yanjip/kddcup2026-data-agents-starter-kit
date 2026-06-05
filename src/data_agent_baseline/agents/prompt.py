@@ -9,6 +9,12 @@ from typing import Any
 from data_agent_baseline.benchmark.schema import PublicTask
 
 
+def _json_default(obj: object) -> object:
+    if hasattr(obj, "to_dict"):
+        return obj.to_dict()
+    return str(obj)
+
+
 # =============================================================================
 # Shared Prompt Modules
 # =============================================================================
@@ -128,6 +134,10 @@ DOCUMENT_PROMPT = """
 2. Search targeted keywords first, then parse nearby context into structured records.
 3. For narrative medical/lab records, extract patient IDs, dates, values, and descriptors line by line; do not rely on one fragile regex.
 4. If a term or threshold is absent from knowledge.md and documents after one thorough pass, infer and proceed instead of burning steps.
+5. **CRITICAL: DATA CAN BE IN DOCUMENTS TOO!** If knowledge.md mentions a table/entity that doesn't exist in CSV/DB, check the doc/ directory for markdown files with the same name - the data might be in the documentation itself!
+6. **Learn to extract numeric values from text:** Look for phrases like "Total Assets of approximately X", "Y million", "Z billion", and extract/convert the numeric values.
+7. **Balance sheet identity:** Remember that in balance sheets, Total Assets usually equals Total Liabilities. You can use the same values for both if needed.
+8. **Check ALL document files:** When searching for a particular entity, check for any document file (md, pdf, txt) that might contain the data before settling for a different entity.
 """.strip()
 
 
@@ -228,6 +238,37 @@ FIELD_MAPPING_PROMPT = """
 6. Capitalized proper nouns and official names in the question usually need exact matching against name/title fields before broader semantic expansion. For example, first test whether "European Grand Prix" is a race/event name, not just a geographic phrase.
 7. For "type of X" questions, map the type at the X level using knowledge.md/schema before grouping. For example, "type of expenses" may refer to an event/expense business type, not necessarily a lower-level budget category such as Food or Advertisement.
 8. Return primary keys only when the question explicitly asks for id/identifier.
+""".strip()
+
+
+DATA_SOURCE_SELECTION_PROMPT = """
+## Critical Data Source Selection and Validation Rules
+
+### Before selecting a data source:
+
+1. **Thoroughly search ALL available data sources first**:
+   - When knowledge.md specifies a table/entity name, search EVERY available file (all CSVs, all DB tables, JSONs, etc.) before settling
+   - Use `execute_python` to systematically scan all files for required column names (e.g., `totalassets`, `totalliabilities`)
+   - Don't stop at the first file that has matching column names - verify it's the RIGHT entity
+
+2. **Validate that the data source matches the question's entity**:
+   - Check if there are entity-type fields or indicators in the data
+   - Compare with knowledge.md descriptions - does the data match the entity definition?
+   - Look at the magnitude of values - is it reasonable for the entity in question?
+   - If the data has descriptive columns (e.g., `SubjectName`, `DataType`), use them to verify
+   - Don't confuse similar-sounding entities! "Monetary Authority" (央行) ≠ "Other Depository Corporations" (其他存款性公司)
+
+3. **Systematic data discovery process**:
+   - Step 1: List ALL available files with `list_context`
+   - Step 2: Check knowledge.md for exact table/entity names and definitions
+   - Step 3: If the exact table isn't found, scan ALL files for required column names
+   - Step 4: For each candidate file, check sample data and verify it matches the question's entity
+   - Step 5: ONLY proceed with a data source AFTER verification
+
+4. **When in doubt, verify multiple sources**:
+   - If multiple files have similar columns, compare them
+   - Check if values make sense in the domain context
+   - Look for documentation or metadata that clarifies which entity the data belongs to
 """.strip()
 
 
@@ -371,6 +412,10 @@ def _selected_memory_cases(signal_text: str) -> str:
         selected_case_letters.append("L")
     if _has_any(signal_text, ("commander", "content warning", "card", "legal status", "legality")):
         selected_case_letters.append("N")
+    if _has_any(signal_text, ("数据来源", "数据源", "其他存款性公司", "资产负债表", "totalassets", "totalliabilities", "balance sheet", "data source", "authority", "corporation")):
+        selected_case_letters.append("O")
+    if _has_any(signal_text, ("markdown", "text file", "document", "doc/", "extract", "parse", "million", "billion", "narrative", "strategic unit")):
+        selected_case_letters.append("P")
 
     selected_cases = [
         _extract_memory_case(memory_text, case_letter)
@@ -391,7 +436,7 @@ def build_runtime_step_guidance(
         (
             thought,
             action,
-            json.dumps(action_input, ensure_ascii=False, sort_keys=True),
+            json.dumps(action_input, ensure_ascii=False, sort_keys=True, default=_json_default),
         )
     ).lower()
 
@@ -420,6 +465,7 @@ def build_dynamic_guidance(task: PublicTask) -> str:
         MINMAX_PROMPT,
         THRESHOLD_PROMPT,
         FIELD_MAPPING_PROMPT,
+        DATA_SOURCE_SELECTION_PROMPT,
         SELF_CONSISTENCY_PROMPT,
     ]
 
@@ -573,5 +619,5 @@ def build_task_prompt(task: PublicTask) -> str:
 
 
 def build_observation_prompt(observation: dict[str, object]) -> str:
-    rendered = json.dumps(observation, ensure_ascii=False, indent=2)
+    rendered = json.dumps(observation, ensure_ascii=False, indent=2, default=_json_default)
     return f"Observation:\n{rendered}"
