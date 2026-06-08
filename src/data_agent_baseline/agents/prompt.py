@@ -51,6 +51,12 @@ CORE_PROMPT = """
 9. All file paths are relative to the task context directory. Use exact paths from `list_context`; do not add a `context/` prefix.
 10. Once you have uniquely identified the needed record/entity set and computed the requested final value/table, call `answer` immediately. Do not keep searching for fields the question did not request.
 11. If a later broad search or fragile regex contradicts an earlier precise lookup, return to the precise evidence instead of overwriting it.
+12. **Tool cost awareness**: Tools have built-in cost tags ([EFFICIENT], [MODERATE], [COSTLY], [RESOURCE-INTENSIVE], [TERMINAL]). Prioritize efficient tools:
+    - [EFFICIENT] tools (SQL queries, schema inspection, context listing) are FAST — use them for initial exploration
+    - [MODERATE] tools (Python execution, document reading) are OK for specific needs
+    - [COSTLY] tools (read_csv, read_json, read_pdf) load FULL files into context — use ONLY for quick schema previews (max_rows=5), NOT for scanning all files
+    - When both CSV and SQLite data sources exist, ALWAYS prefer SQLite (execute_sql/inspect_sqlite_schema) over reading CSV files
+    - `execute_python` can list all files, check file sizes, and search for column names — use it to find the right data source efficiently
 """.strip()
 
 

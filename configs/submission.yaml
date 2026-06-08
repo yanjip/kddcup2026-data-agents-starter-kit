@@ -7,12 +7,12 @@ agent:
   api_key: ""
   max_steps: 30
   temperature: 0.25
-  max_main_steps: 30
+  max_main_steps: 35
   max_subagent_steps: 20
   max_subagents: 3
 
 run:
   output_dir: /output
   run_id: null
-  max_workers: 8
+  max_workers: 4
   task_timeout_seconds: 500

@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field
-from typing import Any
 
 from data_agent_baseline.agents.context_compression import build_messages_with_compressed_steps
 from data_agent_baseline.agents.model import ModelAdapter, ModelMessage
@@ -47,9 +46,10 @@ class ForkRequest:
 class ForkResult:
     subagent_name: str
     success: bool
-    result: Any
+    result: AnswerTable | None
     steps: list[StepRecord]
     error: str | None = None
+    is_partial: bool = False
 
 
 @dataclass(slots=True)
@@ -406,11 +406,39 @@ Use the information above from the video to help answer the question.
                     error=str(exc),
                 )
 
+        # 超过 max_steps 未完成 — 整理当前进度，以部分结果返回（而非报错）
         self.state.failure_reason = f"SubAgent did not complete within max_steps ({self.config.max_steps})."
+
+        # 从已执行的步骤中提炼进度摘要
+        summary_rows: list[list[str]] = [
+            ["status", "PARTIAL - Not fully completed"],
+            ["max_steps", str(self.config.max_steps)],
+            ["steps_used", str(len(self.state.steps))],
+            ["failure_reason", self.state.failure_reason],
+        ]
+
+        # 汇总执行过的关键操作
+        action_log: list[str] = []
+        for step in self.state.steps:
+            if step.action == "__error__":
+                continue
+            content = step.observation.get("content", "") if isinstance(step.observation, dict) else ""
+            preview = str(content)[:120]
+            action_log.append(f"Step {step.step_index}: {step.action} -> {preview}")
+
+        summary_rows.append(["actions_taken", "\n".join(action_log) if action_log else "No actions completed"])
+
+        # 如果有失败原因，也记录下来
+        if self.state.failure_reason:
+            summary_rows.append(["last_failure", self.state.failure_reason])
+
+        partial_answer = AnswerTable(columns=["key", "value"], rows=summary_rows)  # type: ignore[arg-type]
+
         return ForkResult(
             subagent_name=self.name,
-            success=False,
-            result=None,
+            success=True,
+            result=partial_answer,
             steps=list(self.state.steps),
-            error=self.state.failure_reason,
+            error=None,
+            is_partial=True,
         )

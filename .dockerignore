@@ -13,7 +13,7 @@ artifacts/
 public/input/
 public/output/
 demo_samples/
-
+src/db/
 # Evaluation & docs
 score/
 *.md
@@ -25,3 +25,5 @@ score/
 
 # macOS
 .DS_Store
+team1194_v*.tar.gz
+*.tar.gz

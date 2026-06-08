@@ -108,6 +108,7 @@ class OrchestratorAgent:
         self._state = OrchestratorRuntimeState()
         self._pending_subagent_requests: list[ForkRequest] = []  # 待执行的 subagent 请求
         self._subagent_results: dict[str, ForkResult] = {}  # subagent 执行结果
+        self._consecutive_errors: list[dict[str, Any]] = []  # 连续错误追踪
 
     def _filter_tool_descriptions(self, descriptions: str, remaining_slots: int) -> str:
         """当 subagent 槽位已满时，过滤掉 fork_subagent 工具描述"""
@@ -311,11 +312,10 @@ Use the information above from the video to help answer the question.
             else:
                 processed_results.append(result)
                 self._subagent_results[subagent_name] = result
-                logger.info(f"Subagent {subagent_name} completed: success={result.success}")
+                logger.info(f"Subagent {subagent_name} completed: success={result.success}, is_partial={result.is_partial}")
                 
-                # 检查子 agent 是否有有效的 answer，如果有并且我们还没有主 answer，保存它作为候选
-                if result.success and hasattr(result, 'result') and result.result:
-                    # 检查 result 是否是 AnswerTable 类型（或者有 columns/rows）
+                # 检查子 agent 是否有有效的 answer，并且不是部分结果（部分结果不应该作为最终候选答案）
+                if result.success and not result.is_partial and hasattr(result, 'result') and result.result:
                     result_obj = result.result
                     if hasattr(result_obj, 'columns') and hasattr(result_obj, 'rows'):
                         if self._state.answer is None:
@@ -327,6 +327,8 @@ Use the information above from the video to help answer the question.
     async def run(self, task: PublicTask) -> OrchestratorRunResult:
         self._state = OrchestratorRuntimeState()
         self._subagents = []
+        self._consecutive_errors = []
+        self._pending_subagent_requests = []
 
         # Track if fork_subagent has been used (for hard/extreme tasks)
         is_hard_or_extreme = task.difficulty.lower() in ("hard", "extreme")
@@ -599,11 +601,13 @@ Use the information above from the video to help answer the question.
                         "tool": "parallel_subagents_completed",
                         "subagent_count": len(parallel_results),
                         "successful_count": sum(1 for r in parallel_results if r.success),
+                        "partial_count": sum(1 for r in parallel_results if getattr(r, 'is_partial', False)),
                         "results": [
                             {
                                 "subagent_name": r.subagent_name,
                                 "success": r.success,
                                 "result": r.result,
+                                "is_partial": getattr(r, 'is_partial', False),
                                 # 如果 result 是 AnswerTable，显示更多详细信息
                                 "result_details": {
                                     "is_answer_table": hasattr(r.result, 'columns') and hasattr(r.result, 'rows'),
@@ -627,15 +631,69 @@ Use the information above from the video to help answer the question.
                         )
                     )
 
-                    # 如果 subagent 执行失败，给出明确提示
-                    if not subagent_observation["ok"]:
+                    # 如果 subagent 执行失败或只有部分完成，给出明确提示，让主 agent 可以重新规划
+                    partial_count = subagent_observation.get("partial_count", 0)
+                    if partial_count > 0:
+                        partial_details = []
+                        for r in parallel_results:
+                            if getattr(r, 'is_partial', False):
+                                partial_details.append(f"{r.subagent_name}: reached max steps — partial summary available in result")
+                        if partial_details:
+                            re_plan_message = (
+                                f"\n\n⚠️ Some SubAgents ran out of steps and only partially completed:\n"
+                                + "\n".join(partial_details) +
+                                f"\n\nYou have {self.config.max_subagents - len(self._subagents)} subagent slot(s) remaining."
+                                f"\nYou can re-fork these sub-tasks with smaller scope, or use other tools to complete what's missing."
+                                f"\nReview the partial results above and re-plan as needed."
+                            )
+                            messages.append(ModelMessage(role="user", content=re_plan_message))
+                    elif not subagent_observation["ok"]:
                         failure_details = []
+                        failure_types = set()  # 收集失败类型
                         for r in parallel_results:
                             if not r.success and r.error:
                                 failure_details.append(f"{r.subagent_name}: {r.error}")
+                                # 分类失败类型
+                                error_lower = r.error.lower()
+                                if "missing context asset" in error_lower:
+                                    failure_types.add("missing_file")
+                                elif "unknown tool" in error_lower:
+                                    failure_types.add("unknown_tool")
+                                elif "timeout" in error_lower or "timed out" in error_lower:
+                                    failure_types.add("timeout")
+                                elif "no such table" in error_lower or "sqlite" in error_lower:
+                                    failure_types.add("sql_error")
+                                else:
+                                    failure_types.add("other")
                         if failure_details:
+                            # 根据失败类型生成具体建议
+                            suggestions = []
+                            if "missing_file" in failure_types:
+                                suggestions.append(
+                                    "- The file path used by subagent does not exist. Try using `execute_python` to list actual files, "
+                                    "or query the SQLite database instead (rows from CSV may have been loaded into SQLite tables)."
+                                )
+                            if "unknown_tool" in failure_types:
+                                suggestions.append(
+                                    "- Subagent tried an invalid tool. Check the tool name and use available tools only."
+                                )
+                            if "sql_error" in failure_types:
+                                suggestions.append(
+                                    "- Check available SQLite tables with `inspect_sqlite_schema` first, then query with correct table/column names."
+                                )
+                            if "timeout" in failure_types:
+                                suggestions.append(
+                                    "- The sub-task was too complex for a subagent. Try breaking it into simpler queries yourself."
+                                )
+                            if not suggestions:
+                                suggestions.append(
+                                    "- Try using `execute_python` or `inspect_sqlite_schema` + `execute_sql` directly instead of subagents."
+                                )
                             failure_message = (
-                                f"\n\n⚠️ Some SubAgents failed:\n" + "\n".join(failure_details) +
+                                f"\n\n⚠️ SubAgent failures detected:\n"
+                                + "\n".join(failure_details) +
+                                f"\n\nSuggested alternative approaches:\n"
+                                + "\n".join(suggestions) +
                                 f"\n\nYou have used {len(self._subagents)}/{self.config.max_subagents} subagents. "
                                 f"Please use other tools to complete the task or submit your answer with current information."
                             )
@@ -686,26 +744,80 @@ Use the information above from the video to help answer the question.
                 )
                 self._state.steps.append(step_record)
 
+                # 工具执行成功（非 __error__），重置连续错误计数器
+                if tool_result.ok:
+                    self._consecutive_errors.clear()
+
                 if tool_result.is_terminal:
                     self._state.answer = tool_result.answer
                     break
 
             except Exception as exc:
+                # ---- 错误重试熔断机制 ----
+                # 提取错误特征 key（action + action_input 的摘要）
+                _model_step = locals().get('model_step')
+                if _model_step is not None:
+                    current_action = _model_step.action
+                    current_input = str(_model_step.action_input)[:200]
+                else:
+                    current_action = "parse_error"
+                    current_input = str(exc)[:200]
+                error_key = f"{current_action}:{current_input[:200]}"
+
+                self._consecutive_errors.append({
+                    "error_key": error_key,
+                    "action": current_action,
+                    "step_index": step_index,
+                    "error": str(exc),
+                })
+
+                # 统计相同 error_key 的出现次数
+                same_error_count = sum(1 for e in self._consecutive_errors if e["error_key"] == error_key)
+                consecutive_total = len(self._consecutive_errors)
+
                 observation = {
                     "ok": False,
                     "error": str(exc),
                 }
-                self._state.steps.append(
-                    OrchestratorStepRecord(
-                        step_index=step_index,
-                        thought="",
-                        action="__error__",
-                        action_input={},
-                        raw_response=raw_response,
-                        observation=observation,
-                        ok=False,
-                    )
+                
+                step_record = OrchestratorStepRecord(
+                    step_index=step_index,
+                    thought="",
+                    action="__error__",
+                    action_input={},
+                    raw_response=raw_response,
+                    observation=observation,
+                    ok=False,
                 )
+                self._state.steps.append(step_record)
+
+                # 判断是否要注入策略切换信号
+                if same_error_count >= 2:
+                    # 超过 2 次相同错误 → 强制切换策略
+                    force_switch_hint = (
+                        f"\n\n🚫 CRITICAL: You have failed {same_error_count} times "
+                        f"on `{current_action}` with the same input. "
+                        f"This approach is NOT WORKING. You MUST try a completely different strategy.\n"
+                        f"Alternative approaches to consider:\n"
+                        f"- Use `execute_python` to list/scan files before reading them\n"
+                        f"- Use `inspect_sqlite_schema` and `execute_sql` to query the SQLite database\n"
+                        f"- Check `knowledge.md` for table definitions\n"
+                        f"- If you have enough data, submit your answer now with the information you have"
+                    )
+                    messages.append(ModelMessage(role="user", content=force_switch_hint))
+
+                # 连续 4+ 次不同错误 → 可能是系统性问题，建议提交
+                if consecutive_total >= 4 and same_error_count < 2:
+                    give_up_hint = (
+                        f"\n\n⚠️ WARNING: You have encountered {consecutive_total} consecutive errors. "
+                        f"The current approach may be fundamentally flawed. "
+                        f"Consider submitting an answer with what you have, or try a radically different strategy."
+                    )
+                    if consecutive_total >= 5:
+                        # 严重：自动结束，避免 infinite loop
+                        self._state.failure_reason = f"Too many consecutive errors ({consecutive_total}). Last error: {exc}"
+                        break
+                    messages.append(ModelMessage(role="user", content=give_up_hint))
 
         all_steps: list[OrchestratorStepRecord] = list(self._state.steps)
         for subagent in self._subagents:

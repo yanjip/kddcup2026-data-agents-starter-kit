@@ -105,7 +105,10 @@ def _inspect_sqlite_schema(task: PublicTask, action_input: dict[str, Any]) -> To
     # Try to augment the database with CSV/JSON context files
     try:
         augmented_path = augment_sqlite_db(task.context_dir, db_rel_path, path)
-        return ToolExecutionResult(ok=True, content=inspect_sqlite_schema(augmented_path))
+        content = inspect_sqlite_schema(augmented_path)
+        # 覆盖 path 为原始相对路径，避免子代理误用增强后的临时路径
+        content["path"] = db_rel_path
+        return ToolExecutionResult(ok=True, content=content)
     except Exception:
         return ToolExecutionResult(ok=True, content=inspect_sqlite_schema(path))
 
@@ -143,7 +146,10 @@ def _execute_context_sql(task: PublicTask, action_input: dict[str, Any]) -> Tool
     # Try to augment the database with CSV/JSON context files
     try:
         augmented_path = augment_sqlite_db(task.context_dir, db_rel_path, path)
-        return ToolExecutionResult(ok=True, content=execute_read_only_sql(augmented_path, sql, limit=limit))
+        content = execute_read_only_sql(augmented_path, sql, limit=limit)
+        # 覆盖 path 为原始相对路径，避免子代理误用增强后的临时路径
+        content["path"] = db_rel_path
+        return ToolExecutionResult(ok=True, content=content)
     except Exception:
         return ToolExecutionResult(ok=True, content=execute_read_only_sql(path, sql, limit=limit))
 
@@ -424,7 +430,7 @@ def create_default_tool_registry(include_fork_subagent: bool = True) -> ToolRegi
     specs: dict[str, ToolSpec] = {
         "save_result_to_file": ToolSpec(
             name="save_result_to_file",
-            description="Save a large result set (over ~100 rows) to a CSV or JSON file. Use this before calling answer to avoid truncating results.",
+            description="[MODERATE] Save a large result set (over ~100 rows) to a CSV or JSON file. Use this before calling answer to avoid truncating results.",
             input_schema={
                 "columns": ["column_name"],
                 "rows": [["value_1"]],
@@ -434,7 +440,7 @@ def create_default_tool_registry(include_fork_subagent: bool = True) -> ToolRegi
         ),
         "answer": ToolSpec(
             name="answer",
-            description="Submit the final answer table. This is the only valid terminating action. You can provide either: 1) Directly pass 'columns' and 'rows' data, or 2) Pass a file path using 'path', 'table_path', or 'csv_path' parameter to load from a CSV file.",
+            description="[TERMINAL] Submit the final answer table. This is the only valid terminating action. You can provide either: 1) Directly pass 'columns' and 'rows' data, or 2) Pass a file path using 'path', 'table_path', or 'csv_path' parameter to load from a CSV file.",
             input_schema={
                 "columns": ["column_name"],
                 "rows": [["value_1"]],
@@ -442,45 +448,47 @@ def create_default_tool_registry(include_fork_subagent: bool = True) -> ToolRegi
         ),
         "calculate_math": ToolSpec(
             name="calculate_math",
-            description="Evaluate simple mathematical expressions (add, subtract, multiply, divide, modulo, power). Use for arithmetic calculations instead of writing code.",
+            description="[EFFICIENT] Evaluate simple mathematical expressions (add, subtract, multiply, divide, modulo, power). Use for arithmetic calculations instead of writing code.",
             input_schema={"expression": "2 + 3 * 4"},
         ),
         "execute_context_sql": ToolSpec(
             name="execute_context_sql",
-            description="Run a read-only SQL query against a sqlite/db file inside context.",
+            description="[EFFICIENT] Run a read-only SQL query against a sqlite/db file inside context. SQLite is the PREFERRED way to explore and filter structured data — much faster than reading CSV files.",
             input_schema={"path": "relative/path/to/file.sqlite", "sql": "SELECT ...", "limit": 200},
         ),
         "execute_sqlite_query": ToolSpec(
             name="execute_sqlite_query",
-            description="Run a read-only SQL query against a sqlite/db file inside context. Alias for execute_context_sql.",
+            description="[EFFICIENT] Run a read-only SQL query against a sqlite/db file inside context. Alias for execute_context_sql. Prefer this over reading CSV files for structured data.",
             input_schema={"path": "relative/path/to/file.sqlite", "sql": "SELECT ...", "limit": 200},
         ),
         "execute_sql": ToolSpec(
             name="execute_sql",
-            description="Run a read-only SQL query against a sqlite/db file inside context. Alias for execute_context_sql.",
+            description="[EFFICIENT] Run a read-only SQL query against a sqlite/db file inside context. Alias for execute_context_sql. Prefer this over reading CSV files for structured data.",
             input_schema={"path": "relative/path/to/file.sqlite", "sql": "SELECT ...", "limit": 200},
         ),
         "query_sqlite": ToolSpec(
             name="query_sqlite",
-            description="Run a read-only SQL query against a sqlite/db file inside context. Alias for execute_context_sql.",
+            description="[EFFICIENT] Run a read-only SQL query against a sqlite/db file inside context. Alias for execute_context_sql. Prefer this over reading CSV files for structured data.",
             input_schema={"path": "relative/path/to/file.sqlite", "sql": "SELECT ...", "limit": 200},
         ),
         "read_sqlite": ToolSpec(
             name="read_sqlite",
-            description="Run a read-only SQL query against a sqlite/db file inside context. Alias for execute_context_sql.",
+            description="[EFFICIENT] Run a read-only SQL query against a sqlite/db file inside context. Alias for execute_context_sql. Prefer this over reading CSV files for structured data.",
             input_schema={"path": "relative/path/to/file.sqlite", "sql": "SELECT ...", "limit": 200},
         ),
         "query_video": ToolSpec(
             name="query_video",
-            description="Query the video content with a specific question. This will send the full video to the model to answer your question. Use this when the initial video summary doesn't have enough details.",
+            description="[RESOURCE-INTENSIVE] Query the video content with a specific question. This will send the full video to the model to answer your question. Use this when the initial video summary doesn't have enough details.",
             input_schema={"question": "What specific information do you need from the video?"},
         ),
         "execute_python": ToolSpec(
             name="execute_python",
             description=(
-                "Execute arbitrary Python code with the task context directory as the "
+                "[MODERATE] Execute arbitrary Python code with the task context directory as the "
                 "working directory. The tool returns the code's captured stdout as `output`. "
-                f"The execution timeout is fixed at {EXECUTE_PYTHON_TIMEOUT_SECONDS} seconds."
+                f"The execution timeout is fixed at {EXECUTE_PYTHON_TIMEOUT_SECONDS} seconds. "
+                "Use this for: file listing, data filtering, aggregating CSV data, or any custom computation. "
+                "More flexible than read_csv for exploring many files."
             ),
             input_schema={
                 "code": "import os\nprint(sorted(os.listdir('.')))",
@@ -488,37 +496,37 @@ def create_default_tool_registry(include_fork_subagent: bool = True) -> ToolRegi
         ),
         "inspect_sqlite_schema": ToolSpec(
             name="inspect_sqlite_schema",
-            description="Inspect tables and columns in a sqlite/db file inside context.",
+            description="[EFFICIENT] Inspect tables and columns in a sqlite/db file inside context. One call reveals ALL tables and their schemas — faster than exploring individual CSV files.",
             input_schema={"path": "relative/path/to/file.sqlite"},
         ),
         "list_context": ToolSpec(
             name="list_context",
-            description="List files and directories available under context.",
+            description="[EFFICIENT] List files and directories available under context.",
             input_schema={"max_depth": 4},
         ),
         "read_csv": ToolSpec(
             name="read_csv",
-            description="Read a preview of a CSV file inside context.",
+            description="[COSTLY] Read a preview of a CSV file inside context. LOADS THE ENTIRE FILE into context memory. Use only for quick schema previews (max_rows=5). For actual data analysis, prefer SQLite queries or execute_python, which are much more efficient.",
             input_schema={"path": "relative/path/to/file.csv", "max_rows": 20},
         ),
         "read_doc": ToolSpec(
             name="read_doc",
-            description="Read a text-like document inside context.",
+            description="[MODERATE] Read a text-like document inside context. Use for small documents only. For large files, use execute_python to scan/process them.",
             input_schema={"path": "relative/path/to/file.md", "max_chars": 10000},
         ),
         "read_json": ToolSpec(
             name="read_json",
-            description="Read a preview of a JSON file inside context.",
+            description="[COSTLY] Read a preview of a JSON file inside context. For large JSON files, use execute_python to parse and filter instead.",
             input_schema={"path": "relative/path/to/file.json", "max_chars": 10000},
         ),
         "read_pdf": ToolSpec(
             name="read_pdf",
-            description="Read a preview of a PDF file inside context, parsed as markdown.",
+            description="[COSTLY] Read a preview of a PDF file inside context, parsed as markdown. For large PDFs, use save_pdf_to_markdown first, then process with execute_python.",
             input_schema={"path": "relative/path/to/file.pdf", "max_chars": 10000},
         ),
         "save_pdf_to_markdown": ToolSpec(
             name="save_pdf_to_markdown",
-            description="Parse a PDF file and save it as a markdown file in the task output directory.",
+            description="[MODERATE] Parse a PDF file and save it as a markdown file in the task output directory. Useful for large PDFs that can't be fully read via read_pdf.",
             input_schema={"path": "relative/path/to/file.pdf"},
         ),
     }
@@ -527,7 +535,7 @@ def create_default_tool_registry(include_fork_subagent: bool = True) -> ToolRegi
     if include_fork_subagent:
         specs["fork_subagent"] = ToolSpec(
             name="fork_subagent",
-            description="Fork a sub-agent to handle a parallel sub-task. Use this when you identify independent work streams that can be executed in parallel. The sub-agent will inherit your context and work independently.",
+            description="[RESOURCE-INTENSIVE] Fork a sub-agent to handle a parallel sub-task. Use this ONLY when you have identified CLEARLY INDEPENDENT work streams. Each sub-agent consumes a slot (max N total). If sub-agents fail, use other tools instead of retrying fork_subagent.",
             input_schema={
                 "task_description": "Description of the sub-task",
                 "task_context": "Context information for the sub-task",

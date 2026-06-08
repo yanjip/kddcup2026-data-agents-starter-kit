@@ -16,24 +16,46 @@ def inspect_sqlite_schema(path: Path) -> dict[str, object]:
     with _connect_read_only(path) as conn:
         rows = conn.execute(
             """
-            SELECT name, sql
+            SELECT name, sql, type
             FROM sqlite_master
-            WHERE type = 'table' AND name NOT LIKE 'sqlite_%'
-            ORDER BY name
+            WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%'
+            ORDER BY type, name
             """
         ).fetchall()
+        existing_tables = {row[0] for row in rows if row[2] == 'table'}
         tables: list[dict[str, object]] = []
-        for name, create_sql in rows:
+        broken_foreign_keys: list[str] = []
+
+        for name, create_sql, obj_type in rows:
             tables.append(
                 {
                     "name": name,
                     "create_sql": create_sql,
+                    "type": obj_type,
                 }
             )
-    return {
+            # Detect foreign keys referencing non-existent tables
+            if create_sql and obj_type == 'table':
+                import re
+                fk_refs = re.findall(r'REFERENCES\s+(\w+)\s*\(', str(create_sql), re.IGNORECASE)
+                for ref_table in fk_refs:
+                    if ref_table not in existing_tables:
+                        broken_foreign_keys.append(
+                            f"{name} references non-existent table '{ref_table}'"
+                        )
+
+    result: dict[str, object] = {
         "path": str(path),
         "tables": tables,
     }
+
+    if broken_foreign_keys:
+        result["warning"] = (
+            "Some tables reference non-existent tables via foreign keys. "
+            "DO NOT query these referenced tables as they do not exist. "
+            "Broken references: " + "; ".join(broken_foreign_keys)
+        )
+    return result
 
 
 def execute_read_only_sql(path: Path, sql: str, *, limit: int = 10000) -> dict[str, object]:
@@ -62,6 +84,26 @@ def execute_read_only_sql(path: Path, sql: str, *, limit: int = 10000) -> dict[s
 # ---------------------------------------------------------------------------
 
 _AUGMENTED_DB_CACHE: dict[str, Path] = {}
+
+
+def _cleanup_old_augmented_dbs(max_age_hours: float = 24) -> None:
+    """Clean up augmented database directories older than max_age_hours."""
+    import time
+    import shutil
+
+    project_root = Path(__file__).parent.parent.parent
+    augmented_dir = project_root / "db"
+    if not augmented_dir.exists():
+        return
+
+    cutoff = time.time() - max_age_hours * 3600
+    for entry in augmented_dir.iterdir():
+        if entry.is_dir() and entry.name.startswith("dabench_augmented_"):
+            try:
+                if entry.stat().st_mtime < cutoff:
+                    shutil.rmtree(entry, ignore_errors=True)
+            except Exception:
+                pass
 
 
 def _infer_type_from_values(values: list) -> str:
@@ -231,6 +273,9 @@ def augment_sqlite_db(context_dir: Path, db_rel_path: str, db_abs_path: Path) ->
     cache_key = str(db_abs_path.resolve())
     if cache_key in _AUGMENTED_DB_CACHE:
         return _AUGMENTED_DB_CACHE[cache_key]
+
+    # 清理超过24小时的旧临时数据库
+    _cleanup_old_augmented_dbs()
 
     # 在项目根目录创建 db 文件夹，用于统一存放临时数据库文件
     project_root = Path(__file__).parent.parent.parent

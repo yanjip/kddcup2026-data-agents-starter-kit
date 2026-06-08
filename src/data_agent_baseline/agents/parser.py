@@ -244,6 +244,11 @@ def parse_model_step(raw_response: str) -> ModelStep:
     thought = payload.get("thought", "")
     action = payload.get("action")
     action_input = payload.get("action_input", {})
+    
+    # ---- Tolerance fix: "input" is often used by LLMs instead of "action_input" ----
+    if not action_input and "input" in payload:
+        action_input = payload["input"]
+    
     if action is None and "answer" in payload:
         action = "answer"
         raw_answer = payload["answer"]
@@ -265,7 +270,7 @@ def parse_model_step(raw_response: str) -> ModelStep:
     # at the top level instead of inside action_input.
     # e.g. {"action":"execute_python","code":"..."} instead of
     #      {"action":"execute_python","action_input":{"code":"..."}}
-    _reserved_keys = {"thought", "action", "action_input", "answer"}
+    _reserved_keys = {"thought", "action", "action_input", "answer", "input"}
     stray_keys = {k: v for k, v in payload.items() if k not in _reserved_keys}
     if stray_keys:
         for k, v in stray_keys.items():
