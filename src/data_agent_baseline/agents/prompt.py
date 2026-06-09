@@ -86,6 +86,7 @@ OUTPUT_PROMPT = """
 15. CRITICAL - Preserve source column names exactly: Do NOT translate/rename Chinese column names to English. For example, if the data source or question mentions `单位存款/企业存款` and `财政性存款`, use those exact Chinese names in your answer columns, NOT translated names like `corporate_deposits` or `fiscal_deposits`. The only exception is if the question explicitly specifies English column names.
 16. Do NOT add extra grouping/filtering columns (such as `batch_year`, `year`, `date`, `period`, `id`) that were used in your analysis but were NOT explicitly requested by the question. Return ONLY the columns the question asks for.
 17. If the question says "amounts" (plural, 金额), strongly consider that multiple rows of data may be expected. Do not collapse multiple matching records into a single row unless the question explicitly asks for aggregation (sum, total, average, etc.).
+18. Unit conversion: If the source data stores values in 亿元 (100M CNY) but the question does NOT explicitly mention 亿元 as the answer unit, assume the expected answer unit is 元 (the base unit). Convert by multiplying values by 10^8 (100,000,000). For example, 347.06 亿元 = 34,706,000,000 元. Always check whether the question expects values in 元 or 亿元 before submitting.
 """.strip()
 
 

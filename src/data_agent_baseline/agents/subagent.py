@@ -296,7 +296,19 @@ Use the information above from the video to help answer the question.
             # Add urgency reminder when approaching max steps (last 5 steps)
             remaining_steps = self.config.max_steps - step_index + 1
             if remaining_steps <= 5:
-                urgency_message = f"\n\n URGENT: You have only {remaining_steps} step(s) remaining out of {self.config.max_steps} total steps. You MUST submit your final answer using the 'answer' tool in the next step(s). If you do not submit an answer within the remaining steps, the task will fail."
+                urgency_message = (
+                    f"\n\n URGENT: You have only {remaining_steps} step(s) remaining out of {self.config.max_steps} total steps. "
+                    f"You MUST submit your final answer using the 'answer' tool in the next step(s). "
+                    f"If you do not submit an answer within the remaining steps, the task will fail.\n\n"
+                    f"## FINAL CHECK - Original Question:\n{task.question}\n\n"
+                    f"Before calling 'answer', VERIFY:\n"
+                    f"1. Columns match EXACTLY what the question asks for — no extra columns, no missing columns\n"
+                    f"2. Units are correct: if the source data uses 亿元 (100M CNY) but the expected answer unit is 元, "
+                    f"convert by multiplying values by 10^8 (100,000,000)\n"
+                    f"3. NO extra identifier/id/code columns beyond what the question explicitly requests\n"
+                    f"4. Numeric values use full precision (no rounding unless the question specifies)\n"
+                    f"5. Column names use the exact terminology from the question or source schema"
+                )
                 messages.append(ModelMessage(role="user", content=urgency_message))
 
             raw_response = await self.model.complete(messages, task.context_dir)

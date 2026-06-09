@@ -440,7 +440,12 @@ def create_default_tool_registry(include_fork_subagent: bool = True) -> ToolRegi
         ),
         "answer": ToolSpec(
             name="answer",
-            description="[TERMINAL] Submit the final answer table. This is the only valid terminating action. You can provide either: 1) Directly pass 'columns' and 'rows' data, or 2) Pass a file path using 'path', 'table_path', or 'csv_path' parameter to load from a CSV file.",
+            description="[TERMINAL] Submit the final answer table. This is the only valid terminating action. You can provide either: 1) Directly pass 'columns' and 'rows' data, or 2) Pass a file path using 'path', 'table_path', or 'csv_path' parameter to load from a CSV file.\n\n"
+                       "BEFORE CALLING answer, CRITICAL VERIFICATION:\n"
+                       "1. Column names MUST match EXACTLY what the question asks — NO extra columns (no IDs, codes, or intermediate fields)\n"
+                       "2. Units: if source data is in 亿元 but the expected answer is in 元, multiply all values by 10^8 (100,000,000)\n"
+                       "3. Return ONLY the explicitly requested columns — e.g., if question asks for 'fund name and growth rate', do NOT include fund code\n"
+                       "4. Full precision for numeric values; do NOT round unless the question explicitly specifies",
             input_schema={
                 "columns": ["column_name"],
                 "rows": [["value_1"]],

@@ -99,3 +99,36 @@
 
 5. **`LARGE_DOCUMENT_PROMPT`** — 新增第 6 条：
    - 提供从大型文档中提取结构化数据的逐步指南
+
+
+### 6.9日 修改总结
+            
+
+#### 方案1: 最后几步重新注入 question（效果最直接）
+
+| 文件 | 改动 |
+|------|------|
+| [`subagent.py`](file:///Users/yanjp/PycharmProjects/kddcup2026-data-agents-starter-kit/src/data_agent_baseline/agents/subagent.py#L295-L314) | 剩余 ≤5 步时，urgency message 中追加原始 question + 5条 verification checklist |
+| [`orchestrator.py`](file:///Users/yanjp/PycharmProjects/kddcup2026-data-agents-starter-kit/src/data_agent_baseline/agents/orchestrator.py#L380-L399) | 同上（剩余 ≤8 步时触发） |
+
+checklist 包括：
+1. 列名与 question 完全匹配
+2. 单位转换（亿元→元×10⁸）
+3. 无多余 ID/代码列
+4. 数值全精度
+5. 列名用词准确
+
+#### 方案2: answer tool 描述加提醒
+
+| 文件 | 改动 |
+|------|------|
+| [`registry.py`](file:///Users/yanjp/PycharmProjects/kddcup2026-data-agents-starter-kit/src/data_agent_baseline/tools/registry.py#L440-L449) | answer tool description 增加了 "BEFORE CALLING answer" 的4条验证 |
+| [`registry_dev3.py`](file:///Users/yanjp/PycharmProjects/kddcup2026-data-agents-starter-kit/registry_dev3.py#L511-L512) | 添加了第8条单位转换规则 |
+
+#### 方案3: OUTPUT_PROMPT 增加单位转换规则
+
+| 文件 | 改动 |
+|------|------|
+| [`prompt.py`](file:///Users/yanjp/PycharmProjects/kddcup2026-data-agents-starter-kit/src/data_agent_baseline/agents/prompt.py#L93) | 新增第18条规则：**如果源数据是亿元但 question 未明确说亿元，默认答案单位是元，需×10⁸转换** |
+
+这三个改动从 **系统提示词 → 工具描述 → 运行时 prompt** 三个层面共同约束 agent，应该能同时解决你提到的两个问题。

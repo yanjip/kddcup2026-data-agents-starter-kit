@@ -9,7 +9,7 @@ agent:
   temperature: 0.25
   max_main_steps: 35
   max_subagent_steps: 20
-  max_subagents: 3
+  max_subagents: 4
 
 run:
   output_dir: /output
