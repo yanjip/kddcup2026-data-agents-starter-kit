@@ -85,3 +85,11 @@
 - When data is not in CSV/DB, you MUST learn to extract numeric values from text/documents.
 - Use `read_doc` to get the text content, then use Python with regex or string searching to find the numeric values.
 - Remember to handle unit conversions (million, billion, etc.)
+
+### Case Q: Batch with multiple snapshots — return ALL snapshot records
+- When a video defines a "reporting-period batch" with multiple snapshots (e.g., B-2004 batch with Q1-end, Q2-end, Year-end snapshots), you MUST return ALL snapshots' data values as separate rows in your answer.
+- Do NOT pick only the year-end/final snapshot. ALL snapshots belonging to the batch are part of the answer.
+- Use the EXACT column names from the source data (keep Chinese names like `单位存款/企业存款`, NOT English translations like `corporate_deposits`).
+- Do NOT add extra grouping columns like `batch_year` that were not requested.
+- The question using "amounts" (plural) is a clue that multiple rows are expected.
+- Example: task_35 asked for corporate deposit and fiscal deposit amounts for B-2004 batch (3 snapshots), but the agent returned only year-end (1 row) instead of all 3 snapshot rows, used English column names instead of Chinese, and added an extra `batch_year` column.

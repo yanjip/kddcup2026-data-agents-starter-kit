@@ -83,6 +83,9 @@ OUTPUT_PROMPT = """
 12. Before submitting, VERIFY: ONLY the explicitly requested columns are present, NO extra columns, correct grouping column, exact task/schema column terminology, and nulls preserved as-is.
 13. When data has a Province/省份 column (provincial-level data), treat each province's record as an independent observation of the metric. "我国...的记录" (our country's records) with provincial data means return all province records AS-IS, NOT a national aggregate. Do NOT sum/average provinces unless the question explicitly says "全国总计" / "national total" / "sum across provinces".
 14. If the question asks for "A和B" (A and B) or lists specific metrics, ONLY return those exact columns. For example, "展示批发零售贸易业和餐饮业数据" ONLY needs "WholesaleRetailTrade" and "FoodBeverage" columns.
+15. CRITICAL - Preserve source column names exactly: Do NOT translate/rename Chinese column names to English. For example, if the data source or question mentions `单位存款/企业存款` and `财政性存款`, use those exact Chinese names in your answer columns, NOT translated names like `corporate_deposits` or `fiscal_deposits`. The only exception is if the question explicitly specifies English column names.
+16. Do NOT add extra grouping/filtering columns (such as `batch_year`, `year`, `date`, `period`, `id`) that were used in your analysis but were NOT explicitly requested by the question. Return ONLY the columns the question asks for.
+17. If the question says "amounts" (plural, 金额), strongly consider that multiple rows of data may be expected. Do not collapse multiple matching records into a single row unless the question explicitly asks for aggregation (sum, total, average, etc.).
 """.strip()
 
 
@@ -356,6 +359,7 @@ class ContextProfile:
     has_knowledge: bool
     has_document: bool
     has_large_doc: bool
+    has_video: bool
 
 
 def _context_profile(task: PublicTask) -> ContextProfile:
@@ -363,6 +367,7 @@ def _context_profile(task: PublicTask) -> ContextProfile:
     has_knowledge = False
     has_document = False
     has_large_doc = False
+    has_video = False
 
     if not task.context_dir.exists():
         return ContextProfile(
@@ -370,6 +375,7 @@ def _context_profile(task: PublicTask) -> ContextProfile:
             has_knowledge=False,
             has_document=False,
             has_large_doc=False,
+            has_video=False,
         )
 
     for path in task.context_dir.rglob("*"):
@@ -383,12 +389,15 @@ def _context_profile(task: PublicTask) -> ContextProfile:
             has_document = True
         if suffix in {".md", ".txt"} and path.stat().st_size > 50_000:
             has_large_doc = True
+        if suffix in {".mp4", ".avi", ".mov", ".wmv", ".flv", ".webm"}:
+            has_video = True
 
     return ContextProfile(
         suffixes=suffixes,
         has_knowledge=has_knowledge,
         has_document=has_document,
         has_large_doc=has_large_doc,
+        has_video=has_video,
     )
 
 
@@ -466,6 +475,8 @@ def _selected_memory_cases(signal_text: str) -> str:
         selected_case_letters.append("O")
     if _has_any(signal_text, ("markdown", "text file", "document", "doc/", "extract", "parse", "million", "billion", "narrative", "strategic unit")):
         selected_case_letters.append("P")
+    if _has_any(signal_text, ("batch year", "reporting-period batch", "reporting batch", "snapshot", "batch defined", "corporate deposit", "fiscal deposit", "单位存款", "财政性存款", "信贷收支表")):
+        selected_case_letters.append("Q")
 
     selected_cases = [
         _extract_memory_case(memory_text, case_letter)
@@ -537,6 +548,9 @@ def build_dynamic_guidance(task: PublicTask) -> str:
     if profile.has_document:
         sections.append(DOCUMENT_PROMPT)
 
+    if profile.has_video:
+        sections.append(VIDEO_BATCH_SNAPSHOT_PROMPT)
+
     if profile.has_large_doc or (
         task.difficulty.lower() in {"hard", "extreme"}
         and _has_any(
@@ -556,6 +570,25 @@ def build_dynamic_guidance(task: PublicTask) -> str:
 # =============================================================================
 # SubAgent System Prompts
 # =============================================================================
+
+
+VIDEO_BATCH_SNAPSHOT_PROMPT = """
+## Video Batch/Snapshot Handling Rules
+
+When the task includes a video that defines a "reporting-period batch" with multiple snapshots (e.g., B-2004 batch with Q1-end, Q2-end, and Year-end snapshots):
+
+1. **Return ALL snapshots as separate rows**: If the video defines a batch with multiple reporting snapshots, you must return ALL snapshots' data values as separate rows in your answer, NOT just the year-end/final/one snapshot. Each snapshot of the batch is part of the answer.
+
+2. **"Amounts" (plural) is a clue**: When the question uses "amounts" (plural form, like "what are the... amounts"), this strongly implies multiple values are expected. Do not collapse to a single row.
+
+3. **Batch = collection of snapshots**: A "batch year" in this context means a group of reporting snapshots within that year. ALL snapshots belonging to that batch are part of the answer.
+
+4. **DO NOT arbitrarily pick one record**: If you find multiple data records in the data source that correspond to the batch's multiple snapshots (e.g., 3 records for a batch with 3 snapshots), include ALL of them in your answer.
+
+5. **Rule of thumb**: When in doubt about whether to include multiple records from a data source that match the batch criteria, include ALL of them. Having extra rows is safer than missing required rows.
+
+6. **Column name preservation**: Use the EXACT column names from the source data. If the source data uses Chinese names like `单位存款/企业存款` and `财政性存款`, use those exact names — do NOT translate them to English.
+""".strip()
 
 
 SUBAGENT_RESPONSE_EXAMPLES = """
@@ -618,7 +651,7 @@ Example response for final answer:
 """.strip()
 
 
-def build_orchestrator_system_prompt(max_subagents: int, difficulty: str = "medium") -> str:
+def build_orchestrator_system_prompt(max_subagents: int, difficulty: str = "hard") -> str:
     is_hard_or_extreme = difficulty.lower() in ("hard", "extreme")
 
     mandatory_subagent_section = ""
