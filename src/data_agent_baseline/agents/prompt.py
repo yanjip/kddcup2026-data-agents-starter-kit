@@ -54,9 +54,15 @@ CORE_PROMPT = """
 12. **Tool cost awareness**: Tools have built-in cost tags ([EFFICIENT], [MODERATE], [COSTLY], [RESOURCE-INTENSIVE], [TERMINAL]). Prioritize efficient tools:
     - [EFFICIENT] tools (SQL queries, schema inspection, context listing) are FAST — use them for initial exploration
     - [MODERATE] tools (Python execution, document reading) are OK for specific needs
-    - [COSTLY] tools (read_csv, read_json, read_pdf) load FULL files into context — use ONLY for quick schema previews (max_rows=5), NOT for scanning all files
+    - [COSTLY] tools (read_csv, read_json) load FULL files into context — use ONLY for quick schema previews (max_rows=5), NOT for scanning all files
     - When both CSV and SQLite data sources exist, ALWAYS prefer SQLite (execute_sql/inspect_sqlite_schema) over reading CSV files
     - `execute_python` can list all files, check file sizes, and search for column names — use it to find the right data source efficiently
+13. **CRITICAL: Missing table fallback strategy** — When knowledge.md references a table (e.g., `lc_sharetransfer`) but `inspect_sqlite_schema` shows it does NOT exist in the SQLite database:
+    a. Check if a CSV file with the same table name exists (e.g., `csv/lc_sharetransfer.csv`) → use `execute_python` with pandas to read and query
+    b. If no CSV exists, check `doc/` for a markdown file with the same name → the data may be embedded in narrative text
+    c. For narrative documents, use `read_pdf` (for PDFs) or `read_doc` (for text/md files) to get the content, then let the LLM understand and extract the required information. Only use `execute_python` + regex as a last resort for very large files.
+    d. NEVER submit an empty answer just because the SQLite table is missing — the data exists somewhere in the context, you must find it
+    e. If a document contains the data in narrative form, write Python code to parse and extract it systematically
 """.strip()
 
 
@@ -93,6 +99,12 @@ Important:
 5. If knowledge.md does not define a needed threshold or term after one thorough check, do not keep searching. Infer from data or standard domain knowledge and proceed.
 6. Map task keywords to knowledge.md fields before choosing columns such as cost/amount/spent/type/status/rank.
 7. Do not delegate knowledge.md reading when you are the orchestrator; use it to form your own plan.
+8. **CRITICAL: knowledge.md may reference tables that do NOT exist in the SQLite database.** When `inspect_sqlite_schema` or `execute_sql` reports "no such table" for a table mentioned in knowledge.md:
+   a. First, check if a CSV file with the same name exists in the `csv/` directory (e.g., knowledge.md mentions `lc_sharetransfer` → check `csv/lc_sharetransfer.csv`)
+   b. If a matching CSV exists, use `execute_python` with pandas to read it and query the data
+   c. If no CSV exists, check the `doc/` directory for markdown files with the same name — the data may be embedded in narrative text
+   d. For data embedded in narrative documents, use `read_pdf` (for PDFs) or `read_doc` (for text/md files) to extract structured records (see DOCUMENT_PROMPT for extraction patterns)
+   e. NEVER give up just because the SQLite table is missing — the data MUST exist somewhere in the context
 """.strip()
 
 
@@ -136,7 +148,7 @@ JSON_PROMPT = """
 DOCUMENT_PROMPT = """
 ## Document/Text Rules
 
-1. For markdown/text data, use `execute_python` to scan and extract relevant records. `read_doc` previews may be truncated.
+1. For markdown/text data, use `read_doc` (or for PDFs, `read_pdf`) to get the text content, then have the LLM parse and extract relevant records. `execute_python` is only needed for very large files where `read_doc` preview is truncated.
 2. Search targeted keywords first, then parse nearby context into structured records.
 3. For narrative medical/lab records, extract patient IDs, dates, values, and descriptors line by line; do not rely on one fragile regex.
 4. If a term or threshold is absent from knowledge.md and documents after one thorough pass, infer and proceed instead of burning steps.
@@ -144,6 +156,16 @@ DOCUMENT_PROMPT = """
 6. **Learn to extract numeric values from text:** Look for phrases like "Total Assets of approximately X", "Y million", "Z billion", and extract/convert the numeric values.
 7. **Balance sheet identity:** Remember that in balance sheets, Total Assets usually equals Total Liabilities. You can use the same values for both if needed.
 8. **Check ALL document files:** When searching for a particular entity, check for any document file (md, pdf, txt) that might contain the data before settling for a different entity.
+9. **CRITICAL: Structured data extraction from narrative documents** — When a document contains data in narrative/prose form rather than tables:
+   a. Use `read_pdf` (for PDFs) or `read_doc` (for text/md files) to get the full text content. These tools parse the document cleanly and return the text to the LLM for understanding — no regex needed.
+   b. Let the LLM reason about the narrative text to extract the required fields (e.g., fund names, codes, profit values) by understanding the natural language patterns and relationships.
+   c. If the document is too large for `read_pdf`/`read_doc` (truncated output), use `save_pdf_to_markdown` first, then read the resulting markdown file with `read_doc`.
+   d. Extract ALL matching records, not just a few — systematically go through the document content.
+   e. If the document has sections or paragraphs separated by blank lines, process each section independently by asking the LLM to find patterns.
+   f. When numeric values need conversion (e.g., "40,755,680.17 元" → 40755680.17), use a small `execute_python` snippet for the conversion after the LLM has identified which values to extract.
+   g. Print intermediate extraction results to verify correctness before submitting.
+   h. **AVOID fragile regex for narrative text** — regex is brittle for natural language. Use LLM understanding + `read_pdf`/`read_doc` instead.
+10. **When SQLite table is missing but knowledge.md references it:** The data is likely in a document with the same name. Use `read_pdf` (for PDFs) or `read_doc` (for text/md files) to extract the fields that knowledge.md says the table should have. Only fall back to `execute_python` if the file is too large for these tools.
 """.strip()
 
 
@@ -157,6 +179,14 @@ This task likely involves large text/markdown files.
 3. For hard/extreme tasks, fork sub-agents for independent chunks or independent hypotheses when useful.
 4. Focus on records matching the query criteria rather than reading the entire document into the prompt.
 5. For narrative documents such as medical records or lab reports, process line by line and extract structured patient IDs, dates, numeric values, and descriptors. Do not rely on one fragile regex over a truncated preview.
+6. **CRITICAL: When knowledge.md references a table that doesn't exist in SQLite but a doc/ file with the same name exists:**
+   a. Read the FULL document with `read_doc` (for text/md) or `read_pdf` (for PDFs). If truncated, use `save_pdf_to_markdown` first.
+   b. Split the document into paragraphs/sections for systematic processing
+   c. For each paragraph, extract all numeric values, percentages, dates, and entity identifiers
+   d. Map extracted values to the column names that knowledge.md says the table should have
+   e. Build a pandas DataFrame or list of dicts from the extracted data
+   f. Filter/query the DataFrame to answer the question
+   g. Print extraction statistics (e.g., "Found 51 records with pre-transfer holdings") to verify completeness
 """.strip()
 
 
@@ -267,14 +297,28 @@ DATA_SOURCE_SELECTION_PROMPT = """
 3. **Systematic data discovery process**:
    - Step 1: List ALL available files with `list_context`
    - Step 2: Check knowledge.md for exact table/entity names and definitions
-   - Step 3: If the exact table isn't found, scan ALL files for required column names
-   - Step 4: For each candidate file, check sample data and verify it matches the question's entity
-   - Step 5: ONLY proceed with a data source AFTER verification
+   - Step 3: If the exact table isn't found in SQLite, check if a CSV file with the same name exists in the `csv/` directory
+   - Step 4: If no CSV exists, check the `doc/` directory for markdown files with the same name
+   - Step 5: For each candidate file, check sample data and verify it matches the question's entity
+   - Step 6: ONLY proceed with a data source AFTER verification
 
 4. **When in doubt, verify multiple sources**:
    - If multiple files have similar columns, compare them
    - Check if values make sense in the domain context
    - Look for documentation or metadata that clarifies which entity the data belongs to
+
+5. **CSV files as alternative data sources for missing DB tables**:
+   - The SQLite database may NOT contain all tables referenced in knowledge.md
+   - CSV files in the `csv/` directory may contain the missing tables — always check!
+   - Use `execute_python` with pandas to read CSV files: `pd.read_csv('csv/table_name.csv')`
+   - CSV column names may differ slightly from knowledge.md field names — check the actual headers
+   - If a CSV has the table name matching knowledge.md, it is likely the correct data source
+
+6. **Documents as data sources**:
+   - Markdown files in `doc/` may contain structured or semi-structured data
+   - The file name often matches the table name in knowledge.md (e.g., `lc_sharetransfer.md` for `lc_sharetransfer` table)
+   - Use `read_pdf` (for PDFs) or `read_doc` (for text/md files) to read document content. Only use `execute_python` as a fallback if the document is very large and gets truncated.
+   - Do NOT rely on `read_doc` tool alone for large documents — it may truncate the content
 """.strip()
 
 

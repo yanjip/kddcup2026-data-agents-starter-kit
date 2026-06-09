@@ -511,7 +511,7 @@ def create_default_tool_registry(include_fork_subagent: bool = True) -> ToolRegi
         ),
         "read_doc": ToolSpec(
             name="read_doc",
-            description="[MODERATE] Read a text-like document inside context. Use for small documents only. For large files, use execute_python to scan/process them.",
+            description="[MODERATE] Read a text document inside context. Increase max_chars (up to 200000) to read larger files fully. For very large files (>200KB), use execute_python to process sections.",
             input_schema={"path": "relative/path/to/file.md", "max_chars": 10000},
         ),
         "read_json": ToolSpec(
@@ -521,7 +521,7 @@ def create_default_tool_registry(include_fork_subagent: bool = True) -> ToolRegi
         ),
         "read_pdf": ToolSpec(
             name="read_pdf",
-            description="[COSTLY] Read a preview of a PDF file inside context, parsed as markdown. For large PDFs, use save_pdf_to_markdown first, then process with execute_python.",
+            description="[MODERATE] Read a preview of a PDF file inside context, parsed as markdown. Efficiently extracts text content from PDFs for data processing. Prefer this over execute_python + fitz for simpler PDF text extraction.",
             input_schema={"path": "relative/path/to/file.pdf", "max_chars": 10000},
         ),
         "save_pdf_to_markdown": ToolSpec(

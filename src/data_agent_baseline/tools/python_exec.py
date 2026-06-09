@@ -88,8 +88,8 @@ def _run_python_code(
     resolved_stderr_path = Path(stderr_path)
 
     try:
-        # 在 output_dir 中运行代码
-        os.chdir(output_dir)
+        # 在 context_root 中运行代码，使得相对路径指向任务数据目录
+        os.chdir(context_root)
         with _capture_process_streams(resolved_stdout_path, resolved_stderr_path):
             exec(code, namespace, namespace)
         queue.put({"success": True})

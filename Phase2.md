@@ -78,3 +78,24 @@
 2. 不同表使用不同的 ID 列 → 自动检测并报告
 3. 增强后的临时路径泄露 → 路径覆盖
 4. 临时文件堆积 → 自动清理
+
+**修改了 4 个 prompt 模块，全部是通用性增强：**
+
+1. **`CORE_PROMPT`** — 新增第 13 条「Missing table fallback strategy」：
+   - 当 knowledge.md 引用的表在 SQLite 中不存在时，依次检查 CSV 文件 → 文档文件 → 用 Python 提取结构化数据
+   - 明确禁止因 SQLite 表缺失就提交空答案
+
+2. **`KNOWLEDGE_PROMPT`** — 新增第 8 条：
+   - 告知 agent knowledge.md 可能引用了不存在的 SQLite 表
+   - 提供完整的回退路径：CSV → doc/ 文档 → Python 提取
+
+3. **`DOCUMENT_PROMPT`** — 新增第 9-10 条「Structured data extraction from narrative documents」：
+   - 指导 agent 如何用 Python 从叙事性文档中系统性地提取结构化数据
+   - 强调读取完整文档（而非 `read_doc` 的截断预览）
+
+4. **`DATA_SOURCE_SELECTION_PROMPT`** — 新增第 5-6 条：
+   - 明确告知 CSV 文件可能是缺失 DB 表的替代数据源
+   - 明确告知 doc/ 目录中的文件可能包含数据，文件名通常与表名对应
+
+5. **`LARGE_DOCUMENT_PROMPT`** — 新增第 6 条：
+   - 提供从大型文档中提取结构化数据的逐步指南
