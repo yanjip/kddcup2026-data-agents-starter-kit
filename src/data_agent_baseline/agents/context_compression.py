@@ -31,7 +31,11 @@ def build_messages_with_compressed_steps(
     hard_trigger_tokens: int = CONTEXT_COMPRESS_HARD_TRIGGER_TOKENS,
     target_tokens: int = CONTEXT_COMPRESS_TARGET_TOKENS,
 ) -> list[ModelMessage]:
-    full_messages = _append_full_step_messages(base_messages, steps)
+    full_messages = _append_full_step_messages(
+        base_messages,
+        steps,
+        compress_large_observations=True,
+    )
     total_tokens = _message_tokens(full_messages)
     if total_tokens <= trigger_tokens:
         return full_messages
@@ -104,27 +108,12 @@ def _steps_to_messages(
 ) -> list[ModelMessage]:
     messages: list[ModelMessage] = []
     for step in steps:
-        messages.append(ModelMessage(role="assistant", content=str(step.raw_response)))
-        observation_prompt = build_observation_prompt(step.observation)
-        if (
-            compress_large_observations
-            and estimate_tokens(observation_prompt) > LARGE_OBSERVATION_TOKENS
-        ):
-            content = step.observation.get("content")
-            if isinstance(content, dict):
-                compressed_content = _summarize_tool_content(content)
-            else:
-                compressed_content = _summarize_value(content, MAX_OBSERVATION_VALUE_CHARS)
-            compressed_observation = {
-                "ok": step.observation.get("ok"),
-                "tool": step.observation.get("tool"),
-                "content": compressed_content,
-                "compression_note": (
-                    "Large observation compressed for context budget. "
-                    "Use exact rows and values shown here; rerun the tool if more detail is needed."
-                ),
-            }
-            observation_prompt = build_observation_prompt(compressed_observation)
+        raw_response = _clip_text(str(step.raw_response), MAX_ACTION_INPUT_CHARS)
+        messages.append(ModelMessage(role="assistant", content=raw_response))
+        observation = step.observation
+        if compress_large_observations and _should_compress_observation(observation):
+            observation = _compress_observation(observation)
+        observation_prompt = build_observation_prompt(observation)
         messages.append(ModelMessage(role="user", content=observation_prompt))
     return messages
 
@@ -200,6 +189,41 @@ def _summarize_observation(observation: dict[str, Any]) -> dict[str, Any]:
             summary[key] = _summarize_value(observation[key], MAX_OBSERVATION_VALUE_CHARS)
 
     return summary
+
+
+def _should_compress_observation(observation: dict[str, Any]) -> bool:
+    content = observation.get("content")
+    if isinstance(content, dict):
+        rows = content.get("rows")
+        entries = content.get("entries")
+        if isinstance(rows, list) and len(rows) > MAX_ROWS_TO_KEEP:
+            return True
+        if isinstance(entries, list) and len(entries) > MAX_ENTRIES_TO_KEEP:
+            return True
+        for key in ("preview", "output", "stderr", "traceback", "error", "create_sql"):
+            value = content.get(key)
+            if isinstance(value, str) and len(value) > MAX_OBSERVATION_VALUE_CHARS:
+                return True
+    elif isinstance(content, str) and len(content) > MAX_OBSERVATION_VALUE_CHARS:
+        return True
+    return estimate_tokens(build_observation_prompt(observation)) > LARGE_OBSERVATION_TOKENS
+
+
+def _compress_observation(observation: dict[str, Any]) -> dict[str, Any]:
+    content = observation.get("content")
+    if isinstance(content, dict):
+        compressed_content = _summarize_tool_content(content)
+    else:
+        compressed_content = _summarize_value(content, MAX_OBSERVATION_VALUE_CHARS)
+    return {
+        "ok": observation.get("ok"),
+        "tool": observation.get("tool"),
+        "content": compressed_content,
+        "compression_note": (
+            "Large observation compressed for context budget. "
+            "Use exact rows and values shown here; rerun the tool if more detail is needed."
+        ),
+    }
 
 
 def _summarize_tool_content(content: dict[str, Any]) -> dict[str, Any]:

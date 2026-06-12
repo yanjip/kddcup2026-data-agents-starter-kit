@@ -1,14 +1,12 @@
 from __future__ import annotations
 import base64
-import os
 from pathlib import Path
 import asyncio
 import logging
-import time
 from dataclasses import dataclass
 from typing import Any, Protocol
 
-from openai import APIError, AsyncOpenAI, BadRequestError, RateLimitError
+from openai import APIError, APITimeoutError, AsyncOpenAI, BadRequestError, RateLimitError
 
 logger = logging.getLogger(__name__)
 
@@ -58,7 +56,7 @@ class ModelAdapter(Protocol):
     async def complete(self, messages: list[ModelMessage], context_dir: Path | None = None) -> str:
         raise NotImplementedError
     
-    async def summarize_video(self, context_dir: Path) -> str | None:
+    async def summarize_video(self, context_dir: Path, task_question: str) -> str | None:
         """获取视频摘要，重点关注数值信息"""
         raise NotImplementedError
     
@@ -83,6 +81,7 @@ class OpenAIModelAdapter:
         self.temperature = temperature
         self.max_input_length = max_input_length
         self._client: AsyncOpenAI | None = None
+        self._video_cache: dict[Path, str | None] = {}
 
     @property
     def client(self) -> AsyncOpenAI:
@@ -103,8 +102,11 @@ class OpenAIModelAdapter:
 
     def _find_and_encode_video(self, context_dir: Path) -> str | None:
         """查找并编码视频文件"""
-        video_dir = context_dir / "video"
+        video_dir = (context_dir / "video").resolve()
+        if video_dir in self._video_cache:
+            return self._video_cache[video_dir]
         if not video_dir.exists() or not video_dir.is_dir():
+            self._video_cache[video_dir] = None
             return None
         
         video_extensions = [".mp4", ".avi", ".mov", ".mkv", ".webm"]
@@ -112,11 +114,90 @@ class OpenAIModelAdapter:
             video_files = list(video_dir.glob(f"*{ext}"))
             if video_files:
                 video_path = video_files[0]
-                logger.info(f"Found video file: {video_path}")
+                logger.info("Found video file: %s", video_path)
                 video_b64 = base64.b64encode(video_path.read_bytes()).decode("utf-8")
-                logger.info(f"Video encoded, size: {len(video_b64)} chars")
+                logger.info("Video encoded, size: %d chars", len(video_b64))
+                self._video_cache[video_dir] = video_b64
                 return video_b64
+        self._video_cache[video_dir] = None
         return None
+
+    @staticmethod
+    def _chat_messages(messages: list[ModelMessage]) -> list[dict[str, Any]]:
+        return [{"role": message.role, "content": message.content} for message in messages]
+
+    @staticmethod
+    def _video_messages(video_b64: str, text: str) -> list[dict[str, Any]]:
+        return [
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "video_url",
+                        "video_url": {"url": f"data:video/mp4;base64,{video_b64}"},
+                    },
+                    {"type": "text", "text": text},
+                ],
+            }
+        ]
+
+    async def _create_chat_completion(self, messages: list[dict[str, Any]], temperature: float) -> str:
+        response = await self.client.chat.completions.create(
+            model=self.model,
+            messages=messages,
+            extra_body={"enable_thinking": True},
+            temperature=temperature,
+        )
+        choices = response.choices or []
+        if not choices:
+            raise RuntimeError("Model response missing choices.")
+        content = choices[0].message.content
+        if not isinstance(content, str):
+            raise RuntimeError("Model response missing text content.")
+        return content
+
+    async def _request_with_retries(
+        self,
+        request_name: str,
+        messages: list[dict[str, Any]],
+        *,
+        temperature: float,
+        max_retries: int,
+    ) -> str:
+        for attempt in range(1, max_retries + 1):
+            try:
+                return await self._create_chat_completion(messages, temperature)
+            except BadRequestError as exc:
+                logger.error("%s failed with permanent BadRequest: %s", request_name, exc)
+                raise RuntimeError(f"{request_name} failed (400 BadRequest): {exc}") from exc
+            except RateLimitError as exc:
+                if attempt >= max_retries:
+                    logger.error("%s rate limit persisted after %d attempts: %s", request_name, max_retries, exc)
+                    raise RuntimeError(f"{request_name} failed after {max_retries} attempts: {exc}") from exc
+                wait_time = 15 * attempt
+                logger.warning(
+                    "%s rate limited (attempt %d/%d). Waiting %ds...",
+                    request_name,
+                    attempt,
+                    max_retries,
+                    wait_time,
+                )
+                await asyncio.sleep(wait_time)
+            except (APIError, APITimeoutError, asyncio.TimeoutError) as exc:
+                if attempt >= max_retries:
+                    logger.error("%s failed after %d attempts: %s", request_name, max_retries, exc)
+                    raise RuntimeError(f"{request_name} failed after {max_retries} attempts: {exc}") from exc
+                wait_time = min(30, 2 * attempt)
+                logger.warning(
+                    "%s failed (attempt %d/%d): %s. Retrying in %ds...",
+                    request_name,
+                    attempt,
+                    max_retries,
+                    exc,
+                    wait_time,
+                )
+                await asyncio.sleep(wait_time)
+        raise RuntimeError(f"{request_name} failed: max_retries must be at least 1.")
 
     async def summarize_video(self, context_dir: Path, task_question: str) -> str | None:
         """获取视频摘要，重点关注和任务相关的数值信息"""
@@ -141,47 +222,18 @@ class OpenAIModelAdapter:
 
 请用清晰的结构化格式输出，重点突出所有与任务相关的数值信息。"""
 
-        max_retries = 5
-        for attempt in range(1, max_retries + 1):
-            try:
-                messages = [
-                    {
-                        "role": "user",
-                        "content": [
-                            {
-                                "type": "video_url",
-                                "video_url": {
-                                    "url": f"data:video/mp4;base64,{video_b64}",
-                                },
-                            },
-                            {
-                                "type": "text",
-                                "text": summary_prompt,
-                            },
-                        ],
-                    }
-                ]
-                
-                response = await self.client.chat.completions.create(
-                    model=self.model,
-                    messages=messages,
-                    extra_body={"enable_thinking": True},
-                    temperature=0.0
-                )
-                
-                choices = response.choices or []
-                if choices and choices[0].message.content:
-                    summary = choices[0].message.content
-                    logger.info(f"Video summary generated, length: {len(summary)} chars")
-                    return summary
-                
-            except Exception as exc:
-                logger.warning(f"Video summary failed (attempt {attempt}/{max_retries}): {exc}")
-                if attempt < max_retries:
-                    await asyncio.sleep(2 * attempt)
-        
-        logger.error("Failed to generate video summary after multiple attempts")
-        return None
+        try:
+            summary = await self._request_with_retries(
+                "Video summary",
+                self._video_messages(video_b64, summary_prompt),
+                temperature=0.0,
+                max_retries=5,
+            )
+            logger.info("Video summary generated, length: %d chars", len(summary))
+            return summary
+        except Exception as exc:
+            logger.error("Failed to generate video summary: %s", exc)
+            return None
 
     async def query_video(self, question: str, context_dir: Path) -> str | None:
         """发送完整视频+问题，获取模型回答"""
@@ -192,105 +244,28 @@ class OpenAIModelAdapter:
         
         logger.info("Querying video with question...")
         
-        max_retries = 5
-        for attempt in range(1, max_retries + 1):
-            try:
-                messages = [
-                    {
-                        "role": "user",
-                        "content": [
-                            {
-                                "type": "video_url",
-                                "video_url": {
-                                    "url": f"data:video/mp4;base64,{video_b64}",
-                                },
-                            },
-                            {
-                                "type": "text",
-                                "text": question,
-                            },
-                        ],
-                    }
-                ]
-                
-                response = await self.client.chat.completions.create(
-                    model=self.model,
-                    messages=messages,
-                    extra_body={"enable_thinking": True},
-                    temperature=0.0
-                )
-                
-                choices = response.choices or []
-                if choices and choices[0].message.content:
-                    result = choices[0].message.content
-                    logger.info(f"Video query result, length: {len(result)} chars")
-                    return result
-                
-            except Exception as exc:
-                logger.warning(f"Video query failed (attempt {attempt}/{max_retries}): {exc}")
-                if attempt < max_retries:
-                    await asyncio.sleep(2 * attempt)
-        
-        logger.error("Failed to query video after multiple attempts")
-        return None
+        try:
+            result = await self._request_with_retries(
+                "Video query",
+                self._video_messages(video_b64, question),
+                temperature=0.0,
+                max_retries=5,
+            )
+            logger.info("Video query result, length: %d chars", len(result))
+            return result
+        except Exception as exc:
+            logger.error("Failed to query video: %s", exc)
+            return None
 
     async def complete(self, messages: list[ModelMessage], context_dir: Path | None = None) -> str:
+        del context_dir
         messages = self._truncate_messages(messages)
-        max_retries = 8
-        last_exception = None
-
-        for attempt in range(1, max_retries + 1):
-            try:
-                # 简单构建消息列表
-                api_messages = []
-                for message in messages:
-                    api_messages.append({"role": message.role, "content": message.content})
-
-                response = await self.client.chat.completions.create(
-                    model=self.model,
-                    messages=api_messages,
-                    extra_body={"enable_thinking": True},
-                    temperature=self.temperature
-                )
-
-                choices = response.choices or []
-                if not choices:
-                    raise RuntimeError("Model response missing choices.")
-                content = choices[0].message.content
-                if not isinstance(content, str):
-                    raise RuntimeError("Model response missing text content.")
-                return content
-
-            except BadRequestError as exc:
-                # 400 永久错误（如 input 超长）：不重试，直接抛出
-                logger.error(f"BadRequest 400 (permanent, no retry): {exc}")
-                raise RuntimeError(f"Model request failed (400 BadRequest): {exc}") from exc
-            except RateLimitError as exc:
-                # 429 限流专用：长退避，给 API 配额恢复时间
-                last_exception = exc
-                if attempt < max_retries:
-                    wait_time = 15 * attempt  # 15s, 30s, 45s...
-                    logger.warning(f"Rate limit 429 (attempt {attempt}/{max_retries}). Waiting {wait_time}s...")
-                    await asyncio.sleep(wait_time)
-                else:
-                    logger.error(f"Rate limit persisted after {max_retries} attempts: {exc}")
-                    raise RuntimeError(f"Model request failed after {max_retries} attempts: {exc}") from exc
-            except APIError as exc:
-                last_exception = exc
-                if attempt < max_retries:
-                    logger.warning(f"Model request failed (attempt {attempt}/{max_retries}): {exc}. Retrying...")
-                    await asyncio.sleep(2 * attempt)
-                else:
-                    logger.error(f"Model request failed after {max_retries} attempts: {exc}")
-                    raise RuntimeError(f"Model request failed after {max_retries} attempts: {exc}") from exc
-            except Exception as exc:
-                last_exception = exc
-                if attempt < max_retries:
-                    logger.warning(f"Model request failed (attempt {attempt}/{max_retries}): {exc}. Retrying...")
-                    await asyncio.sleep(2 * attempt)
-                else:
-                    logger.error(f"Model request failed after {max_retries} attempts: {exc}")
-                    raise RuntimeError(f"Model request failed after {max_retries} attempts: {exc}") from exc
+        return await self._request_with_retries(
+            "Model request",
+            self._chat_messages(messages),
+            temperature=self.temperature,
+            max_retries=8,
+        )
 
     @staticmethod
     def _estimate_tokens(text: str) -> float:

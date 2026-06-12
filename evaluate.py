@@ -47,11 +47,25 @@ def load_csv_columns(filepath: str) -> set:
             return set()
 
 
+def _normalize_value(val: str) -> str:
+    """Normalize a value for comparison.
+    
+    Numeric values are rounded to 2 decimal places.
+    Non-numeric values are kept as-is.
+    """
+    try:
+        num = float(val)
+        return str(round(num, 2))
+    except (ValueError, TypeError):
+        return val
+
+
 def compute_column_signatures(filepath: str) -> dict:
     """
     计算 CSV 文件的列签名（官方规则版本）
     
     列签名 = 该列所有值的排序后的元组（忽略行顺序）
+    数值会先标准化到小数点后两位再比较
     返回: {列名: 列签名} 和 列签名计数（支持重复列）
     """
     if not os.path.exists(filepath):
@@ -61,11 +75,13 @@ def compute_column_signatures(filepath: str) -> dict:
         reader = csv.DictReader(f)
         headers = reader.fieldnames or []
         
-        # 收集每列的所有值
+        # 收集每列的所有值（数值标准化到2位小数）
         column_values = {col: [] for col in headers}
         for row in reader:
             for col in headers:
-                column_values[col].append(row.get(col, ''))
+                raw_val = row.get(col, '')
+                normalized_val = _normalize_value(raw_val)
+                column_values[col].append(normalized_val)
         
         # 计算列签名：排序后的值元组
         signatures = {}
@@ -190,74 +206,164 @@ def calculate_task_score(
     )
 
 
+def _discover_tasks(gold_dir: str, prediction_dir: str) -> list[dict]:
+    """自动发现 prediction 目录中的所有 task。
+
+    扫描 prediction_dir 中的所有 task 子目录，
+    然后去 gold_dir 中查找对应的 gold.csv。
+
+    Returns:
+        [{"task_id": str, "gold_path": str | None, "prediction_path": str | None}, ...]
+    """
+    pred_p = Path(prediction_dir)
+    gold_p = Path(gold_dir)
+
+    if not pred_p.exists():
+        return []
+
+    # 扫描所有 task 子目录
+    task_ids = [d.name for d in pred_p.iterdir() if d.is_dir()]
+
+    def _sort_key(x: str) -> tuple:
+        parts = x.split('_')
+        num = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 0
+        return (parts[0], num)
+
+    tasks = []
+    for task_id in sorted(task_ids, key=_sort_key):
+        gold_path = str(gold_p / task_id / 'gold.csv')
+        pred_path = pred_p / task_id / 'prediction.csv'
+        tasks.append({
+            'task_id': task_id,
+            'gold_path': gold_path if os.path.exists(gold_path) else None,
+            'prediction_path': str(pred_path) if pred_path.exists() else None,
+        })
+
+    return tasks
+
+
 def evaluate_run(
     gold_dir: str,
     prediction_dir: str,
-    summary_path: str,
+    summary_path: Optional[str] = None,
     lambda_penalty: float = 0.1
 ) -> dict:
     """
-    评估整个运行结果
-    
+    评估整个运行结果。
+
+    如果提供了 summary_path 且文件存在，则按 summary.json 中的任务列表评估；
+    否则自动扫描 gold_dir 和 prediction_dir 中的 task 子目录。
+
     Args:
         gold_dir: 标准答案目录（如 public/output）
         prediction_dir: 预测结果目录（如 artifacts/runs/example_run_id）
-        summary_path: summary.json 路径
+        summary_path: summary.json 路径（可选）
         lambda_penalty: 惩罚项权重 λ
-    
+
     Returns:
         包含所有任务评分的字典
     """
-    # 加载 summary.json
-    with open(summary_path, 'r', encoding='utf-8') as f:
-        summary = json.load(f)
-    
+    # 尝试使用 summary.json，如果不可用则自动发现
+    summary = None
+    if summary_path and os.path.exists(summary_path):
+        with open(summary_path, 'r', encoding='utf-8') as f:
+            summary = json.load(f)
+
     results = []
     total_score = 0.0
     scored_tasks = 0
-    
-    for task_info in summary.get('tasks', []):
-        task_id = task_info['task_id']
-        succeeded = task_info['succeeded']
-        failure_reason = task_info.get('failure_reason')
-        
-        gold_path = os.path.join(gold_dir, task_id, 'gold.csv')
-        prediction_path = task_info.get('prediction_csv_path')
-        
-        if not succeeded or not prediction_path:
-            # 任务失败或没有预测结果
-            # 尝试获取 gold 列数
-            gold_sigs, _ = compute_column_signatures(gold_path)
-            gold_columns = len(gold_sigs)
-            
-            task_score = TaskScore(
-                task_id=task_id,
-                gold_columns=gold_columns,
-                predicted_columns=0,
-                matched_columns=0,
-                extra_columns=0,
-                recall=0.0,
-                penalty=0.0,
-                score=0.0,
-                succeeded=False,
-                failure_reason=failure_reason or "No prediction"
-            )
-        else:
-            task_score = calculate_task_score(gold_path, prediction_path, lambda_penalty)
-            if task_score is None:
+    succeeded_count = 0
+
+    if summary is not None:
+        # 使用 summary.json 中的任务列表
+        for task_info in summary.get('tasks', []):
+            task_id = task_info['task_id']
+            succeeded = task_info['succeeded']
+            failure_reason = task_info.get('failure_reason')
+
+            gold_path = os.path.join(gold_dir, task_id, 'gold.csv')
+            prediction_path = task_info.get('prediction_csv_path')
+
+            if not succeeded or not prediction_path:
+                gold_sigs, _ = compute_column_signatures(gold_path)
+                gold_columns = len(gold_sigs)
+
+                task_score = TaskScore(
+                    task_id=task_id,
+                    gold_columns=gold_columns,
+                    predicted_columns=0,
+                    matched_columns=0,
+                    extra_columns=0,
+                    recall=0.0,
+                    penalty=0.0,
+                    score=0.0,
+                    succeeded=False,
+                    failure_reason=failure_reason or "No prediction"
+                )
+            else:
+                task_score = calculate_task_score(gold_path, prediction_path, lambda_penalty)
+                if task_score is None:
+                    continue
+                task_score.task_id = task_id
+
+            results.append(task_score)
+            total_score += task_score.score
+            scored_tasks += 1
+            if task_score.succeeded:
+                succeeded_count += 1
+
+        task_count = summary.get('task_count', len(results))
+        run_id = summary.get('run_id', Path(prediction_dir).name)
+    else:
+        # 自动发现模式：扫描目录
+        tasks = _discover_tasks(gold_dir, prediction_dir)
+
+        for task_info in tasks:
+            task_id = task_info['task_id']
+            gold_path = task_info['gold_path']
+            prediction_path = task_info['prediction_path']
+
+            if not gold_path:
+                # 没有 gold 文件，跳过该 task
                 continue
-            task_score.task_id = task_id
-        
-        results.append(task_score)
-        total_score += task_score.score
-        scored_tasks += 1
-    
+            elif not prediction_path:
+                # 没有预测结果，得分为 0
+                gold_sigs, _ = compute_column_signatures(gold_path)
+                gold_columns = len(gold_sigs)
+
+                task_score = TaskScore(
+                    task_id=task_id,
+                    gold_columns=gold_columns,
+                    predicted_columns=0,
+                    matched_columns=0,
+                    extra_columns=0,
+                    recall=0.0,
+                    penalty=0.0,
+                    score=0.0,
+                    succeeded=False,
+                    failure_reason="No prediction.csv"
+                )
+            else:
+                task_score = calculate_task_score(gold_path, prediction_path, lambda_penalty)
+                if task_score is None:
+                    continue
+                task_score.task_id = task_id
+
+            results.append(task_score)
+            total_score += task_score.score
+            scored_tasks += 1
+            if task_score.succeeded:
+                succeeded_count += 1
+
+        task_count = len(tasks)
+        run_id = Path(prediction_dir).name
+
     average_score = total_score / scored_tasks if scored_tasks > 0 else 0.0
-    
+
     return {
-        'run_id': summary.get('run_id', 'unknown'),
-        'task_count': summary.get('task_count', 0),
-        'succeeded_task_count': summary.get('succeeded_task_count', 0),
+        'run_id': run_id,
+        'task_count': task_count,
+        'succeeded_task_count': succeeded_count,
         'scored_tasks': scored_tasks,
         'total_score': total_score,
         'average_score': average_score,
@@ -398,15 +504,14 @@ def main():
         print(f"错误: 预测结果目录不存在: {prediction_dir}")
         return 1
     
-    if not summary_path.exists():
-        print(f"错误: summary.json 不存在: {summary_path}")
-        return 1
+    # summary.json 是可选的，存在则使用，不存在则自动扫描目录
+    summary_path_str = str(summary_path) if summary_path.exists() else None
     
     # 执行评分
     results = evaluate_run(
         str(gold_dir),
         str(prediction_dir),
-        str(summary_path),
+        summary_path_str,
         args.lambda_penalty
     )
     

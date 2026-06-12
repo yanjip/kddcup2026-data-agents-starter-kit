@@ -85,6 +85,18 @@
 - When data is not in CSV/DB, you MUST learn to extract numeric values from text/documents.
 - Use `read_doc` to get the text content, then use Python with regex or string searching to find the numeric values.
 - Remember to handle unit conversions (million, billion, etc.)
+- **Use ONE comprehensive `execute_python` call** to extract ALL data, not iterative refinement across multiple calls. Aim to extract everything in 1-2 calls max.
+- **CRITICAL: Comma-separated numbers** — Financial values in narrative text often use commas as thousands separators (e.g., `347,060,105`). Your regex MUST handle commas:
+  - Good: `re.findall(r'[\d,]+(?:\.\d+)?', text)` then `.replace(',', '')`
+  - Bad: `re.findall(r'\d+\.\d+', text)` — this misses integer values entirely
+  - Bad: `re.findall(r'[\d]+', text)` — this splits `347,060,105` into separate parts
+- **Look for "of" patterns**: In English financial documents, look for patterns like:
+  - "Total Assets of X" (value follows the word "of")
+  - "valued at X"  
+  - "approximately X million/billion"
+  - "reaching X" / "grew to X" / "recorded at X"
+- **One-shot strategy**: Use `re.findall(r'([\d,]+(?:\.\d+)?)\s*(million|billion)?', text, re.I)` to find all numbers with their unit suffix in one pass, then convert (million→*1e6, billion→*1e9) and find the max.
+- **Date-value pairing**: Look for dates (`20XX-XX-XX`) and their nearby numeric values in paragraphs together. If the document is organized by entity/section, search for keywords like "Total Assets" and extract the value from the same sentence or paragraph.
 
 ### Case Q: Batch with multiple snapshots — return ALL snapshot records
 - When a video defines a "reporting-period batch" with multiple snapshots (e.g., B-2004 batch with Q1-end, Q2-end, Year-end snapshots), you MUST return ALL snapshots' data values as separate rows in your answer.

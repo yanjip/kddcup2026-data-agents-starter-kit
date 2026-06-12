@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import csv
 import json
+import math
 import multiprocessing
 import re
 from collections.abc import Callable
@@ -112,7 +113,17 @@ def _write_csv(path: Path, columns: list[str], rows: list[list[Any]]) -> None:
         writer = csv.writer(handle)
         writer.writerow(columns)
         for row in rows:
-            writer.writerow(row)
+            writer.writerow([_normalize_csv_cell(value) for value in row])
+
+
+def _normalize_csv_cell(value: Any) -> Any:
+    if value is None:
+        return ""
+    if isinstance(value, float) and math.isnan(value):
+        return ""
+    if isinstance(value, str) and value.strip().lower() in {"null", "none", "nan", "na", "n/a"}:
+        return ""
+    return value
 
 
 def _failure_run_result_payload(task_id: str, failure_reason: str) -> dict[str, Any]:
@@ -188,10 +199,10 @@ def _run_single_task_core(
         os.environ.update(original_env)
 
 
-def _run_single_task_in_subprocess(task_id: str, config: AppConfig, queue: multiprocessing.Queue[Any]) -> None:
+def _run_single_task_in_subprocess(task_id: str, config: AppConfig, queue: multiprocessing.Queue[Any], task_output_dir: Path | None = None) -> None:
     import traceback
     try:
-        result = _run_single_task_core(task_id=task_id, config=config)
+        result = _run_single_task_core(task_id=task_id, config=config, task_output_dir=task_output_dir)
         queue.put(
             {
                 "ok": True,
@@ -208,15 +219,15 @@ def _run_single_task_in_subprocess(task_id: str, config: AppConfig, queue: multi
         )
 
 
-def _run_single_task_with_timeout(*, task_id: str, config: AppConfig) -> dict[str, Any]:
+def _run_single_task_with_timeout(*, task_id: str, config: AppConfig, task_output_dir: Path | None = None) -> dict[str, Any]:
     timeout_seconds = config.run.task_timeout_seconds
     if timeout_seconds <= 0:
-        return _run_single_task_core(task_id=task_id, config=config)
+        return _run_single_task_core(task_id=task_id, config=config, task_output_dir=task_output_dir)
 
     queue: multiprocessing.Queue[Any] = multiprocessing.Queue()
     process = multiprocessing.Process(
         target=_run_single_task_in_subprocess,
-        args=(task_id, config, queue),
+        args=(task_id, config, queue, task_output_dir),
     )
     process.start()
     process.join(timeout_seconds)
@@ -281,14 +292,21 @@ def run_single_task(
     started_at = perf_counter()
     try:
         task_output_dir = run_output_dir / task_id
-        # 对于单个任务，直接在主进程中运行（不使用子进程），便于调试和查看日志
-        run_result = _run_single_task_core(
-            task_id=task_id, 
-            config=config, 
-            model=model, 
-            tools=tools,
-            task_output_dir=task_output_dir
-        )
+        if model is not None or tools is not None:
+            # 传入了自定义 model/tools 时，直接在主进程中运行（不使用子进程），便于调试和查看日志
+            run_result = _run_single_task_core(
+                task_id=task_id, 
+                config=config, 
+                model=model, 
+                tools=tools,
+                task_output_dir=task_output_dir
+            )
+        else:
+            run_result = _run_single_task_with_timeout(
+                task_id=task_id,
+                config=config,
+                task_output_dir=task_output_dir,
+            )
         run_result["e2e_elapsed_seconds"] = round(perf_counter() - started_at, 3)
     except Exception:
         import traceback

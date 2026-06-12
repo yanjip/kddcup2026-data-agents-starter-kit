@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+import shutil
 import multiprocessing
 import os
 import sys
@@ -69,6 +70,47 @@ def _read_captured_stream(path: Path) -> str:
     return path.read_text(encoding="utf-8", errors="replace")
 
 
+def _snapshot_files(root: Path) -> dict[Path, tuple[int, int]]:
+    snapshot: dict[Path, tuple[int, int]] = {}
+    for path in root.rglob("*"):
+        if not path.is_file():
+            continue
+        try:
+            stat = path.stat()
+        except OSError:
+            continue
+        snapshot[path] = (stat.st_mtime_ns, stat.st_size)
+    return snapshot
+
+
+def _move_generated_context_files(
+    context_root: Path,
+    output_dir: Path,
+    before: dict[Path, tuple[int, int]],
+) -> list[str]:
+    moved: list[str] = []
+    output_dir.mkdir(parents=True, exist_ok=True)
+    for path in context_root.rglob("*"):
+        if not path.is_file():
+            continue
+        try:
+            stat = path.stat()
+        except OSError:
+            continue
+        previous = before.get(path)
+        if previous is not None and previous == (stat.st_mtime_ns, stat.st_size):
+            continue
+
+        rel_path = path.relative_to(context_root)
+        target = output_dir / rel_path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if target.exists():
+            target = target.with_name(f"{target.stem}_generated{target.suffix}")
+        shutil.move(path.as_posix(), target.as_posix())
+        moved.append(rel_path.as_posix())
+    return moved
+
+
 def _run_python_code(
     context_root: str,
     output_dir: str,
@@ -88,11 +130,20 @@ def _run_python_code(
     resolved_stderr_path = Path(stderr_path)
 
     try:
-        # 在 context_root 中运行代码，使得相对路径指向任务数据目录
-        os.chdir(context_root)
+        # 在 context_root 中运行代码，使得相对路径能读取任务数据目录。
+        # 执行结束后会把新生成/修改的文件迁移到 output_dir，避免污染输入 context。
+        resolved_context_root = Path(context_root).resolve()
+        resolved_output_dir = Path(output_dir).resolve()
+        before_files = _snapshot_files(resolved_context_root)
+        os.chdir(resolved_context_root)
         with _capture_process_streams(resolved_stdout_path, resolved_stderr_path):
             exec(code, namespace, namespace)
-        queue.put({"success": True})
+        moved_files = _move_generated_context_files(
+            resolved_context_root,
+            resolved_output_dir,
+            before_files,
+        )
+        queue.put({"success": True, "moved_generated_files": moved_files})
     except BaseException as exc:  # noqa: BLE001
         queue.put(
             {

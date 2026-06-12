@@ -395,27 +395,42 @@ Use the information above from the video to help answer the question.
                         steps=list(self.state.steps),
                     )
             except Exception as exc:
-                observation = {
-                    "ok": False,
-                    "error": str(exc),
-                }
-                self.state.steps.append(
-                    StepRecord(
-                        step_index=step_index,
-                        thought="",
-                        action="__error__",
-                        action_input={},
-                        raw_response=raw_response,
-                        observation=observation,
-                        ok=False,
-                    )
-                )
+                # parse_model_step 失败时，尝试抢救已经成功执行的步骤结果
+                salvaged_rows: list[list[str]] = [
+                    ["status", "ERROR - Failed to parse model response"],
+                    ["error", str(exc)],
+                    ["steps_used", str(len(self.state.steps))],
+                ]
+                # 取最后一个成功的 execute_python 步骤输出作为抢救结果
+                for step in reversed(self.state.steps):
+                    if step.action == "__error__":
+                        continue
+                    if step.action == "execute_python" and step.ok:
+                        obs = step.observation
+                        if isinstance(obs, dict) and isinstance(obs.get("content"), dict):
+                            output = obs["content"].get("output", "")
+                            if output.strip():
+                                salvaged_rows.append(["last_successful_step", f"Step {step.step_index}: {step.action}"])
+                                salvaged_rows.append(["salvaged_output", output[:5000]])
+                                break
+                # 汇总执行过的关键操作
+                action_log: list[str] = []
+                for step in self.state.steps:
+                    if step.action == "__error__":
+                        continue
+                    content = step.observation.get("content", "") if isinstance(step.observation, dict) else ""
+                    preview = str(content)[:120]
+                    action_log.append(f"Step {step.step_index}: {step.action} -> {preview}")
+                salvaged_rows.append(["actions_taken", "\n".join(action_log) if action_log else "No actions completed"])
+
+                partial_answer = AnswerTable(columns=["key", "value"], rows=salvaged_rows)  # type: ignore[arg-type]
                 return ForkResult(
                     subagent_name=self.name,
-                    success=False,
-                    result=None,
+                    success=True,
+                    result=partial_answer,
                     steps=list(self.state.steps),
                     error=str(exc),
+                    is_partial=True,
                 )
 
         # 超过 max_steps 未完成 — 整理当前进度，以部分结果返回（而非报错）

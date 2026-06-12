@@ -190,6 +190,20 @@ Use the information above from the video to help answer the question.
                     subagent_context += f"Result rows: {answer_dict.get('rows', [])}\n"
                 elif subagent.state.failure_reason:
                     subagent_context += f"Status: FAILED - {subagent.state.failure_reason}\n"
+                    # 尝试从失败 sub-agent 的最后成功步骤中抢救部分结果
+                    partial_outputs = []
+                    for step in reversed(subagent.state.steps):
+                        if step.action == "__error__":
+                            continue
+                        if step.action == "execute_python" and step.ok:
+                            obs = step.observation
+                            if isinstance(obs, dict) and isinstance(obs.get("content"), dict):
+                                output = obs["content"].get("output", "")
+                                if output.strip():
+                                    partial_outputs.append(f"  Step {step.step_index} ({step.action}) output:\n{output[:3000]}")
+                                    break  # 只取最后一个成功步骤
+                    if partial_outputs:
+                        subagent_context += "Partial results salvaged:\n" + "\n".join(partial_outputs) + "\n"
                 else:
                     subagent_context += f"Status: INCOMPLETE\n"
             subagent_context += "\nIMPORTANT: Use the successful SubAgent results above to compose your final answer. Do NOT ignore them.\n"

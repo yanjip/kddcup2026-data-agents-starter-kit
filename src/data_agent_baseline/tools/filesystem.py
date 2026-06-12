@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import csv
 import json
+import os
 from pathlib import Path
 
 import fitz
@@ -16,13 +17,32 @@ def resolve_context_path(task: PublicTask, relative_path: str) -> Path:
     while cleaned_path.startswith("context/"):
         cleaned_path = cleaned_path[len("context/"):]
 
-    candidate = (task.context_dir / cleaned_path).resolve()
     context_root = task.context_dir.resolve()
+    candidate = (task.context_dir / cleaned_path).resolve()
+    if context_root in candidate.parents or candidate == context_root:
+        if candidate.exists():
+            return candidate
+
+    output_dir_value = os.environ.get("TASK_OUTPUT_DIR")
+    if output_dir_value:
+        output_root = Path(output_dir_value).resolve()
+        output_candidates = [
+            (output_root / cleaned_path).resolve(),
+        ]
+        raw_path = Path(cleaned_path)
+        if raw_path.is_absolute():
+            output_candidates.append(raw_path.resolve())
+
+        for output_candidate in output_candidates:
+            if (
+                (output_root in output_candidate.parents or output_candidate == output_root)
+                and output_candidate.exists()
+            ):
+                return output_candidate
+
     if context_root not in candidate.parents and candidate != context_root:
         raise ValueError(f"Path escapes context dir: {relative_path}")
-    if not candidate.exists():
-        raise FileNotFoundError(f"Missing context asset: {relative_path}")
-    return candidate
+    raise FileNotFoundError(f"Missing context asset: {relative_path}")
 
 
 def list_context_tree(task: PublicTask, *, max_depth: int = 4) -> dict[str, object]:
@@ -85,7 +105,7 @@ def read_json_preview(task: PublicTask, relative_path: str, *, max_chars: int = 
     }
 
 
-def read_doc_preview(task: PublicTask, relative_path: str, *, max_chars: int = 10000) -> dict[str, object]:
+def read_doc_preview(task: PublicTask, relative_path: str, *, max_chars: int = 100000) -> dict[str, object]:
     path = resolve_context_path(task, relative_path)
     text = path.read_text(errors="replace")
     return {
@@ -134,7 +154,7 @@ def save_parsed_pdf(task: PublicTask, relative_path: str) -> dict[str, object]:
     }
 
 
-def read_pdf_preview(task: PublicTask, relative_path: str, *, max_chars: int = 10000) -> dict[str, object]:
+def read_pdf_preview(task: PublicTask, relative_path: str, *, max_chars: int = 30000) -> dict[str, object]:
     path = resolve_context_path(task, relative_path)
     markdown_content = parse_pdf_to_markdown(path)
     return {

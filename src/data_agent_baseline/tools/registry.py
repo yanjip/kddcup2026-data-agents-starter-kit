@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
+import re
 from typing import Any, Callable
 
 from data_agent_baseline.benchmark.schema import AnswerTable, PublicTask
@@ -22,6 +24,29 @@ from data_agent_baseline.tools.sqlite import (
 )
 
 EXECUTE_PYTHON_TIMEOUT_SECONDS = 30
+
+CONTEXT_ONLY_ANSWER_COLUMNS = {
+    "province",
+    "provincename",
+    "province_name",
+    "省份",
+    "地区",
+    "region",
+    "area",
+    "enddate",
+    "end_date",
+    "date",
+    "日期",
+    "year",
+    "年份",
+    "month",
+    "月份",
+    "period",
+    "id",
+    "code",
+    "编号",
+    "代码",
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -61,13 +86,13 @@ def _read_json(task: PublicTask, action_input: dict[str, Any]) -> ToolExecutionR
 
 def _read_doc(task: PublicTask, action_input: dict[str, Any]) -> ToolExecutionResult:
     path = str(action_input["path"])
-    max_chars = int(action_input.get("max_chars", 10000))
+    max_chars = int(action_input.get("max_chars", 100000))
     return ToolExecutionResult(ok=True, content=read_doc_preview(task, path, max_chars=max_chars))
 
 
 def _read_pdf(task: PublicTask, action_input: dict[str, Any]) -> ToolExecutionResult:
     path = str(action_input["path"])
-    max_chars = int(action_input.get("max_chars", 10000))
+    max_chars = int(action_input.get("max_chars", 30000))
     return ToolExecutionResult(ok=True, content=read_pdf_preview(task, path, max_chars=max_chars))
 
 
@@ -189,6 +214,16 @@ def _is_scalar_answer_value(value: Any) -> bool:
     return value is None or isinstance(value, (str, int, float, bool))
 
 
+def _normalize_empty_answer_cell(value: Any) -> Any:
+    if value is None:
+        return ""
+    if isinstance(value, float) and math.isnan(value):
+        return ""
+    if isinstance(value, str) and value.strip().lower() in {"null", "none", "nan", "na", "n/a"}:
+        return ""
+    return value
+
+
 def _normalize_answer_input(action_input: dict[str, Any], context_dir: Any = None) -> tuple[list[str], list[list[Any]]]:
     normalized = dict(action_input)
     
@@ -198,11 +233,15 @@ def _normalize_answer_input(action_input: dict[str, Any], context_dir: Any = Non
     if has_file_path:
         try:
             import csv
+            import os
             from pathlib import Path
             resolved_path = None
             
             # Try multiple ways to resolve the path
             possible_paths = []
+            task_output_dir = os.environ.get("TASK_OUTPUT_DIR")
+            if task_output_dir:
+                possible_paths.append(Path(task_output_dir) / file_path)
             if context_dir:
                 possible_paths.append(Path(str(context_dir)) / file_path)
             possible_paths.append(Path(file_path))
@@ -242,7 +281,7 @@ def _normalize_answer_input(action_input: dict[str, Any], context_dir: Any = Non
                                         parsed_row.append(None)
                                 except (ValueError, TypeError):
                                     parsed_row.append(val if val else None)
-                            rows.append(parsed_row)
+                            rows.append([_normalize_empty_answer_cell(value) for value in parsed_row])
                 if columns and rows:
                     logger.info(f"Successfully read {len(columns)} columns and {len(rows)} rows from file")
                     return columns, rows
@@ -264,7 +303,15 @@ def _normalize_answer_input(action_input: dict[str, Any], context_dir: Any = Non
     columns = normalized.get("columns")
     rows = normalized.get("rows")
     if isinstance(columns, list) and isinstance(rows, list):
+        # Allow empty rows (empty result set) as long as columns are provided
         return list(columns), list(rows)
+    if columns is None and isinstance(rows, list) and len(rows) == 0:
+        # data/rows is empty and no columns specified — cannot infer schema
+        raise ValueError(
+            "answer.data is empty and no columns were specified. "
+            "You MUST provide 'columns' together with your data, even if the result set is empty. "
+            "Example: {\"columns\": [\"column_name\"], \"data\": []}"
+        )
 
     for wrapper_key in ("output", "answer"):
         wrapped = normalized.get(wrapper_key)
@@ -302,6 +349,65 @@ def _normalize_answer_input(action_input: dict[str, Any], context_dir: Any = Non
     raise ValueError("answer.columns must be a non-empty list of strings.")
 
 
+def _normalize_column_name(column: str) -> str:
+    return re.sub(r"[\s_\-()（）\[\]【】/\\:：,，.。]+", "", column).lower()
+
+
+def _question_mentions_column(question: str, column: str) -> bool:
+    question_norm = _normalize_column_name(question)
+    column_norm = _normalize_column_name(column)
+    if not column_norm:
+        return False
+    return column_norm in question_norm or column in question
+
+
+def _question_asks_for_breakdown(question: str) -> bool:
+    question_lower = question.lower()
+    breakdown_markers = (
+        "分布",
+        "分布情况",
+        "按",
+        "各",
+        "每",
+        "group by",
+        "breakdown",
+        "distribution",
+        "count by",
+        "tally",
+        "summarize by",
+    )
+    return any(marker in question_lower for marker in breakdown_markers)
+
+
+def _project_answer_columns_for_question(
+    question: str,
+    columns: list[str],
+    rows: list[list[Any]],
+) -> tuple[list[str], list[list[Any]], list[str]]:
+    """Drop obvious context-only columns that the task question did not request."""
+    if len(columns) <= 1:
+        return columns, rows, []
+
+    keep_indexes: list[int] = []
+    dropped_columns: list[str] = []
+    for index, column in enumerate(columns):
+        normalized = _normalize_column_name(column)
+        if (
+            normalized in CONTEXT_ONLY_ANSWER_COLUMNS
+            and not _question_mentions_column(question, column)
+        ):
+            dropped_columns.append(column)
+            continue
+        keep_indexes.append(index)
+
+    if not dropped_columns or not keep_indexes:
+        return columns, rows, []
+
+    projected_columns = [columns[index] for index in keep_indexes]
+    projected_rows = [[row[index] for index in keep_indexes] for row in rows]
+    return projected_columns, projected_rows, dropped_columns
+
+
 def _save_result_to_file(task: PublicTask, action_input: dict[str, Any]) -> ToolExecutionResult:
     """Save a large result set to a CSV or JSON file in the task directory."""
     columns = action_input.get("columns", [])
@@ -335,7 +441,9 @@ def _save_result_to_file(task: PublicTask, action_input: dict[str, Any]) -> Tool
             with open(output_path, "w", newline="", encoding="utf-8") as f:
                 writer = csv.writer(f)
                 writer.writerow(columns)
-                writer.writerows(rows)
+                writer.writerows(
+                    [[_normalize_empty_answer_cell(value) for value in row] for row in rows]
+                )
         elif file_format == "json":
             import json
             with open(output_path, "w", encoding="utf-8") as f:
@@ -370,6 +478,16 @@ def _save_result_to_file(task: PublicTask, action_input: dict[str, Any]) -> Tool
 
 
 def _answer(task: PublicTask, action_input: dict[str, Any]) -> ToolExecutionResult:
+    if _question_asks_for_breakdown(task.question) and not any(
+        key in action_input
+        for key in ("columns", "rows", "data", "path", "table_path", "csv_path", "output", "answer")
+    ):
+        raise ValueError(
+            "This question asks for a grouped/breakdown table. "
+            "Call answer with explicit 'columns' and 'rows' containing ALL groups; "
+            "do not submit a scalar key/value object."
+        )
+
     columns, rows = _normalize_answer_input(action_input, task.context_dir)
     if not isinstance(columns, list) or not columns or not all(isinstance(item, str) for item in columns):
         raise ValueError("answer.columns must be a non-empty list of strings.")
@@ -382,16 +500,27 @@ def _answer(task: PublicTask, action_input: dict[str, Any]) -> ToolExecutionResu
             raise ValueError("Each answer row must be a list.")
         if len(row) != len(columns):
             raise ValueError("Each answer row must match the number of columns.")
-        normalized_rows.append(list(row))
+        normalized_rows.append([_normalize_empty_answer_cell(value) for value in row])
 
+    columns, normalized_rows, dropped_columns = _project_answer_columns_for_question(
+        task.question,
+        list(columns),
+        normalized_rows,
+    )
     answer = AnswerTable(columns=list(columns), rows=normalized_rows)
+    content: dict[str, Any] = {
+        "status": "submitted",
+        "column_count": len(columns),
+        "row_count": len(normalized_rows),
+    }
+    if dropped_columns:
+        content["dropped_unrequested_columns"] = dropped_columns
+        content["column_projection_note"] = (
+            "Dropped context/filter columns not mentioned in the task question before final submission."
+        )
     return ToolExecutionResult(
         ok=True,
-        content={
-            "status": "submitted",
-            "column_count": len(columns),
-            "row_count": len(normalized_rows),
-        },
+        content=content,
         is_terminal=True,
         answer=answer,
     )
@@ -516,8 +645,8 @@ def create_default_tool_registry(include_fork_subagent: bool = True) -> ToolRegi
         ),
         "read_doc": ToolSpec(
             name="read_doc",
-            description="[MODERATE] Read a text document inside context. Increase max_chars (up to 200000) to read larger files fully. For very large files (>200KB), use execute_python to process sections.",
-            input_schema={"path": "relative/path/to/file.md", "max_chars": 10000},
+            description="[MODERATE] Read a text document inside context. Default max_chars=100000 gives you a large preview (100KB). Increase max_chars (up to 200000) to read larger files fully. For very large files (>200KB), use execute_python to process sections.",
+            input_schema={"path": "relative/path/to/file.md", "max_chars": 100000},
         ),
         "read_json": ToolSpec(
             name="read_json",
@@ -526,8 +655,8 @@ def create_default_tool_registry(include_fork_subagent: bool = True) -> ToolRegi
         ),
         "read_pdf": ToolSpec(
             name="read_pdf",
-            description="[MODERATE] Read a preview of a PDF file inside context, parsed as markdown. Efficiently extracts text content from PDFs for data processing. Prefer this over execute_python + fitz for simpler PDF text extraction.",
-            input_schema={"path": "relative/path/to/file.pdf", "max_chars": 10000},
+            description="[MODERATE] Read a preview of a PDF file inside context, parsed as markdown. Default max_chars=30000 is for orientation, not full-document extraction. For complete extraction, use save_pdf_to_markdown and process the saved markdown with execute_python, returning only counts, missing keys, samples, and final tables.",
+            input_schema={"path": "relative/path/to/file.pdf", "max_chars": 30000},
         ),
         "save_pdf_to_markdown": ToolSpec(
             name="save_pdf_to_markdown",

@@ -47,7 +47,7 @@ CORE_PROMPT = """
 5. If a tool call fails, read the error and fix the input format or switch strategy. If the same code/tool fails twice, the third attempt MUST use a different approach.
 6. For relationship counts, use `DISTINCT` or Python `set()` to avoid double-counting.
 7. If the task expects one value or a small result set, verify your output is not returning too many rows.
-8. Keep empty/null values as-is. Never substitute missing values with data from another column.
+8. Keep empty/null values as empty strings in the final answer. Never substitute missing values with data from another column, and never drop a requested record just because one returned value is null/empty.
 9. All file paths are relative to the task context directory. Use exact paths from `list_context`; do not add a `context/` prefix.
 10. Once you have uniquely identified the needed record/entity set and computed the requested final value/table, call `answer` immediately. Do not keep searching for fields the question did not request.
 11. If a later broad search or fragile regex contradicts an earlier precise lookup, return to the precise evidence instead of overwriting it.
@@ -63,6 +63,7 @@ CORE_PROMPT = """
     c. For narrative documents, use `read_pdf` (for PDFs) or `read_doc` (for text/md files) to get the content, then let the LLM understand and extract the required information. Only use `execute_python` + regex as a last resort for very large files.
     d. NEVER submit an empty answer just because the SQLite table is missing — the data exists somewhere in the context, you must find it
     e. If a document contains the data in narrative form, write Python code to parse and extract it systematically
+14. Treat files in canonical data folders (`db/`, `csv/`, `json/`, `doc/`, and `knowledge.md`) as source data. Do not use root-level files with result-like names such as `*_result.csv`, `*_results.csv`, or `*_records.csv` as authoritative source data; they may be generated intermediates from prior runs.
 """.strip()
 
 
@@ -75,20 +76,22 @@ OUTPUT_PROMPT = """
 4. Multiple metrics usually belong horizontally in one row, not pivoted into multiple metric-name rows.
 5. For "how many" or simple count questions, return only the count column/value unless the question explicitly asks for a breakdown by category.
 6. If the question asks for "type of X and total value", group by the requested type level, not by lower-level descriptions unless explicitly asked.
-7. Keep null/empty optional attributes as null/empty; do not fill them from other columns.
+7. Keep null/empty optional attributes as empty strings in the final answer; do not fill them from other columns and do not drop their rows.
 8. When asked for "full name" or similar combined attributes and the data has separate name fields, return individual components such as `first_name` and `last_name` as separate columns.
 9. For "list/show all records/transactions/people/customers/events that..." tasks, ONLY return the explicitly requested value/status fields. Do NOT add extra identifying columns unless the question explicitly asks for them.
 10. For "tally", "summarize", "count by", "types/categories/elements", or similar wording, decide the output grain before answering: distinct values, counts per value, totals per value, or per-record details. Do not return per-record detail rows when the question asks for a category/element summary.
 11. Preserve source/schema column names for fields you actually return unless the question explicitly asks for a renamed label. Do not add filter/grouping fields to the final answer just because they were used to compute it.
-12. Before submitting, VERIFY: ONLY the explicitly requested columns are present, NO extra columns, correct grouping column, exact task/schema column terminology, and nulls preserved as-is.
+12. Before submitting, VERIFY: ONLY the explicitly requested columns are present, NO extra columns, correct grouping column, exact task/schema column terminology, and nulls preserved as empty strings.
 13. When data has a Province/省份 column (provincial-level data), treat each province's record as an independent observation of the metric. "我国...的记录" (our country's records) with provincial data means return all province records AS-IS, NOT a national aggregate. Do NOT sum/average provinces unless the question explicitly says "全国总计" / "national total" / "sum across provinces".
 14. If the question asks for "A和B" (A and B) or lists specific metrics, ONLY return those exact columns. For example, "展示批发零售贸易业和餐饮业数据" ONLY needs "WholesaleRetailTrade" and "FoodBeverage" columns.
 15. CRITICAL - Preserve source column names exactly: Do NOT translate/rename Chinese column names to English. For example, if the data source or question mentions `单位存款/企业存款` and `财政性存款`, use those exact Chinese names in your answer columns, NOT translated names like `corporate_deposits` or `fiscal_deposits`. The only exception is if the question explicitly specifies English column names.
 16. Do NOT add extra grouping/filtering columns (such as `batch_year`, `year`, `date`, `period`, `id`) that were used in your analysis but were NOT explicitly requested by the question. Return ONLY the columns the question asks for.
 17. If the question says "amounts" (plural, 金额), strongly consider that multiple rows of data may be expected. Do not collapse multiple matching records into a single row unless the question explicitly asks for aggregation (sum, total, average, etc.).
-18. Unit conversion: If the source data stores values in 亿元 (100M CNY) but the question does NOT explicitly mention 亿元 as the answer unit, assume the expected answer unit is 元 (the base unit). Convert by multiplying values by 10^8 (100,000,000). For example, 347.06 亿元 = 34,706,000,000 元. Always check whether the question expects values in 元 or 亿元 before submitting.
+18. CRITICAL: Do NOT add `WHERE metric IS NOT NULL`, `.dropna()`, `.notna()` filters, or equivalent filtering on a final returned column unless the question explicitly asks for non-null records. If a matching record has a missing requested value, keep the row and output an empty string for that cell.
+19. For aggregate outputs, preserve the aggregate column label produced by the chosen source/query (for example `COUNT(*)`, `count(*)`, or `AVG(cost)`) unless the question explicitly asks for a different column name.
 """.strip()
 
+# 18. Unit conversion: If the source data stores values in 亿元 (100M CNY) but the question does NOT explicitly mention 亿元 as the answer unit, assume the expected answer unit is 元 (the base unit). Convert by multiplying values by 10^8 (100,000,000). For example, 347.06 亿元 = 34,706,000,000 元. Always check whether the question expects values in 元 or 亿元 before submitting.
 
 KNOWLEDGE_PROMPT = """
 ## knowledge.md Usage
@@ -152,24 +155,42 @@ JSON_PROMPT = """
 DOCUMENT_PROMPT = """
 ## Document/Text Rules
 
-1. For markdown/text data, use `read_doc` (or for PDFs, `read_pdf`) to get the text content, then have the LLM parse and extract relevant records. `execute_python` is only needed for very large files where `read_doc` preview is truncated.
+1. For markdown/text/PDF data, use `read_doc` or `read_pdf` only for orientation and format discovery. For complete extraction from long documents, save or read the file with `execute_python` and return only compact diagnostics, samples, and final structured results.
 2. Search targeted keywords first, then parse nearby context into structured records.
 3. For narrative medical/lab records, extract patient IDs, dates, values, and descriptors line by line; do not rely on one fragile regex.
 4. If a term or threshold is absent from knowledge.md and documents after one thorough pass, infer and proceed instead of burning steps.
 5. **CRITICAL: DATA CAN BE IN DOCUMENTS TOO!** If knowledge.md mentions a table/entity that doesn't exist in CSV/DB, check the doc/ directory for markdown files with the same name - the data might be in the documentation itself!
 6. **Learn to extract numeric values from text:** Look for phrases like "Total Assets of approximately X", "Y million", "Z billion", and extract/convert the numeric values.
-7. **Balance sheet identity:** Remember that in balance sheets, Total Assets usually equals Total Liabilities. You can use the same values for both if needed.
-8. **Check ALL document files:** When searching for a particular entity, check for any document file (md, pdf, txt) that might contain the data before settling for a different entity.
-9. **CRITICAL: Structured data extraction from narrative documents** — When a document contains data in narrative/prose form rather than tables:
-   a. Use `read_pdf` (for PDFs) or `read_doc` (for text/md files) to get the full text content. These tools parse the document cleanly and return the text to the LLM for understanding — no regex needed.
-   b. Let the LLM reason about the narrative text to extract the required fields (e.g., fund names, codes, profit values) by understanding the natural language patterns and relationships.
-   c. If the document is too large for `read_pdf`/`read_doc` (truncated output), use `save_pdf_to_markdown` first, then read the resulting markdown file with `read_doc`.
+7. **CRITICAL: Handle comma-separated numbers in Python regex** — Financial documents often use commas as thousands separators (e.g., `347,060,105`). When extracting numbers with regex:
+   - Use `re.findall(r'[\\d,]+(?:\\.\\d+)?', text)` to capture comma-separated integers and decimals
+   - Always call `.replace(',', '')` before `float()` conversion
+   - DO NOT use `re.findall(r'\\d+', text)` — it splits `347,060,105` into `[347, 060, 105]`
+   - DO NOT use `re.findall(r'\\d+\\.\\d+', text)` — it misses integers entirely
+   - Test your regex on a small sample before running on the full document
+7b. **Bidirectional extraction: The number can be BEFORE or AFTER the keyword.** In financial narrative text:
+   - Pattern A (number BEFORE keyword): `1,817,970 in DepositsWithCentralBank` → capture `(\\d[\\d,]*(?:\\.\\d+)?)\\s*(?:in|held as|as|of)\\s*DepositsWithCentralBank`
+   - Pattern B (keyword BEFORE number): `DepositsWithCentralBank of 1,817,970` or `DepositsWithCentralBank, which stood at 1,817,970` → capture `DepositsWithCentralBank[\\s\\S]*?(\\d[\\d,]*(?:\\.\\d+)?)`
+   - Use BOTH patterns and deduplicate by position/context, or better: extract every (keyword, number) pair from each paragraph using findall on both directions.
+   - **Self-verify:** After extraction, print the raw paragraph text alongside each extracted value to confirm you got the right number. If values look wrong (e.g. extracting `168,170` instead of `1,817,970`), your regex is matching the wrong number — change the pattern, do NOT re-run the same code.
+8. **Balance sheet identity:** Remember that in balance sheets, Total Assets usually equals Total Liabilities. You can use the same values for both if needed.
+9. **Check ALL document files:** When searching for a particular entity, check for any document file (md, pdf, txt) that might contain the data before settling for a different entity.
+10. **CRITICAL: Structured data extraction from narrative documents** — When a document contains data in narrative/prose form rather than tables:
+   a. Use `read_pdf`/`read_doc` for a small preview to learn the structure, not to load the whole document into the conversation.
+   b. For PDFs, use `save_pdf_to_markdown` and then `execute_python` to scan the saved markdown or original PDF text programmatically.
+   c. Let Python process the full document and print compact outputs: section boundaries, extraction counts, missing keys, 5-10 representative raw snippets, and the final table.
    d. Extract ALL matching records, not just a few — systematically go through the document content.
    e. If the document has sections or paragraphs separated by blank lines, process each section independently by asking the LLM to find patterns.
    f. When numeric values need conversion (e.g., "40,755,680.17 元" → 40755680.17), use a small `execute_python` snippet for the conversion after the LLM has identified which values to extract.
-   g. Print intermediate extraction results to verify correctness before submitting.
+   g. Print intermediate extraction results to verify correctness before submitting; do not print the whole document.
    h. **AVOID fragile regex for narrative text** — regex is brittle for natural language. Use LLM understanding + `read_pdf`/`read_doc` instead.
-10. **When SQLite table is missing but knowledge.md references it:** The data is likely in a document with the same name. Use `read_pdf` (for PDFs) or `read_doc` (for text/md files) to extract the fields that knowledge.md says the table should have. Only fall back to `execute_python` if the file is too large for these tools.
+11. **When SQLite table is missing but knowledge.md references it:** The data is likely in a document with the same name. Use `read_pdf` (for PDFs) or `read_doc` (for text/md files) to extract the fields that knowledge.md says the table should have. Only fall back to `execute_python` if the file is too large for these tools.
+12. **Document extraction completeness checks are mandatory:**
+   - Never limit extraction to guessed page ranges such as "first 5 pages" unless you first print evidence that the section ends there.
+   - When joining extracted keys from one section to values from another section, print counts for each side and the merged count.
+   - If one side has more distinct entity keys than the other, or merged count is smaller than either side, STOP and inspect missing keys before computing the final answer.
+   - Do not use a CSV or table produced by a failed/partial extraction step as final evidence unless you have independently verified that it contains all expected matching records.
+   - If a sub-agent result says `ERROR`, `partial`, `salvaged`, or reports mismatched counts, treat it as debugging evidence only, not as an authoritative dataset.
+   - Keep tool observations compact: avoid printing large raw text blocks; print counts, missing IDs/keys, and short snippets around failures.
 """.strip()
 
 
@@ -184,13 +205,15 @@ This task likely involves large text/markdown files.
 4. Focus on records matching the query criteria rather than reading the entire document into the prompt.
 5. For narrative documents such as medical records or lab reports, process line by line and extract structured patient IDs, dates, numeric values, and descriptors. Do not rely on one fragile regex over a truncated preview.
 6. **CRITICAL: When knowledge.md references a table that doesn't exist in SQLite but a doc/ file with the same name exists:**
-   a. Read the FULL document with `read_doc` (for text/md) or `read_pdf` (for PDFs). If truncated, use `save_pdf_to_markdown` first.
+   a. Do not load the full document into the LLM context. Use `read_doc`/`read_pdf` for orientation; for full coverage, use `save_pdf_to_markdown` plus `execute_python`.
    b. Split the document into paragraphs/sections for systematic processing
    c. For each paragraph, extract all numeric values, percentages, dates, and entity identifiers
    d. Map extracted values to the column names that knowledge.md says the table should have
    e. Build a pandas DataFrame or list of dicts from the extracted data
    f. Filter/query the DataFrame to answer the question
    g. Print extraction statistics (e.g., "Found 51 records with pre-transfer holdings") to verify completeness
+   h. If extraction joins identifiers to values, print distinct identifier counts, distinct value-key counts, merged counts, and missing keys on both sides. Do not answer until missing keys are resolved.
+   i. Keep stdout concise. Do not print the full source text or huge DataFrames; print head/tail samples and diagnostics only.
 """.strip()
 
 
@@ -302,23 +325,29 @@ DATA_SOURCE_SELECTION_PROMPT = """
    - Step 1: List ALL available files with `list_context`
    - Step 2: Check knowledge.md for exact table/entity names and definitions
    - Step 3: If the exact table isn't found in SQLite, check if a CSV file with the same name exists in the `csv/` directory
-   - Step 4: If no CSV exists, check the `doc/` directory for markdown files with the same name
+   - Step 4: If no CSV exists, check the `doc/` directory for markdown/PDF files with the same name
    - Step 5: For each candidate file, check sample data and verify it matches the question's entity
    - Step 6: ONLY proceed with a data source AFTER verification
 
-4. **When in doubt, verify multiple sources**:
+4. **Exact table names beat similar table names**:
+   - If knowledge.md maps the question to an exact table name, use that exact table's source even when another DB table has similar columns.
+   - Do NOT substitute a similar-looking table by intuition. A table whose name only partially overlaps may represent a different grain, time window, entity, or metric.
+   - If the exact table is available only as `doc/<table>.md` or `doc/<table>.pdf`, parse that document and join the extracted records to DB tables as needed.
+   - For category distributions from document-backed tables, first build the qualifying entity set from the exact source, then group/join attributes such as education.
+
+5. **When in doubt, verify multiple sources**:
    - If multiple files have similar columns, compare them
    - Check if values make sense in the domain context
    - Look for documentation or metadata that clarifies which entity the data belongs to
 
-5. **CSV files as alternative data sources for missing DB tables**:
+6. **CSV files as alternative data sources for missing DB tables**:
    - The SQLite database may NOT contain all tables referenced in knowledge.md
    - CSV files in the `csv/` directory may contain the missing tables — always check!
    - Use `execute_python` with pandas to read CSV files: `pd.read_csv('csv/table_name.csv')`
    - CSV column names may differ slightly from knowledge.md field names — check the actual headers
    - If a CSV has the table name matching knowledge.md, it is likely the correct data source
 
-6. **Documents as data sources**:
+7. **Documents as data sources**:
    - Markdown files in `doc/` may contain structured or semi-structured data
    - The file name often matches the table name in knowledge.md (e.g., `lc_sharetransfer.md` for `lc_sharetransfer` table)
    - Use `read_pdf` (for PDFs) or `read_doc` (for text/md files) to read document content. Only use `execute_python` as a fallback if the document is very large and gets truncated.
@@ -625,6 +654,16 @@ When collecting and returning data records as your final answer:
 - If you use `execute_sql` or similar database tools, ensure you fetch all results (the default limit has been increased to handle this).
 - Check the total count of matching records and verify you've included all of them in your answer.
 - If your result set has 50 rows or more, FIRST use `save_result_to_file` to save the complete results to a CSV file, then use `answer` to submit. This ensures large datasets are preserved without truncation.
+- If your extraction is incomplete, has mismatched key/value counts, or only produced debugging output, DO NOT call `answer`; continue fixing extraction or return a clear error with the missing-count diagnostics.
+
+## IMPORTANT - Document Reading Priority
+
+When your task involves extracting data from documents (markdown, PDF):
+1. **Use `read_doc`/`read_pdf` FIRST for orientation only**. Do not load large documents wholesale into the LLM context.
+2. **Data may be embedded in narrative text**, not just in tables. Look for numerical values mentioned alongside column names or field labels within paragraphs.
+3. If the document is large or truncated, use `save_pdf_to_markdown` and `execute_python` to read the file in sections or search for specific keywords.
+4. Only fall back to SQLite/CSV after confirming the document does not contain the required data. Do NOT start with the database.
+5. Keep outputs compact: counts, missing keys, short snippets, and final structured rows — not full document text.
 
 {ANSWER_FORMAT_PROMPT}
 
@@ -675,6 +714,18 @@ You are the Orchestrator Agent responsible for coordinating data analysis tasks.
 3. Synthesize tool and sub-agent results into one final answer.
 4. Submit final results with the `answer` tool.
 
+## Anti-Looping Rule
+
+If you run Python code and the extracted values look wrong (e.g. extracting CashInVault when you want DepositsWithCentralBank, or getting far fewer records than expected):
+1. **Do NOT re-run the same code** — the result will be the same.
+2. Instead, debug by printing raw paragraph/text samples to understand the actual data format.
+3. Change your extraction approach (different regex direction, or switch to LLM-based extraction), then re-run.
+4. If the same approach fails 3 times in a row, switch strategies entirely rather than repeating with minor variations.
+
+## Partial SubAgent Results
+
+If a sub-agent result is marked partial, contains `ERROR`, or reports mismatched extraction counts, treat it only as debugging evidence. Do not compute the final answer from its saved files or salvaged output until you independently verify completeness and resolve missing keys.
+
 ## Fork Mechanism
 
 When a sub-task can run independently, call:
@@ -694,10 +745,24 @@ Task-specific guidance will be provided in the user prompt based on available fi
 
 def build_task_prompt(task: PublicTask) -> str:
     dynamic_guidance = build_dynamic_guidance(task)
+
+    # Pre-compute the unified data index (zero ReAct steps — pure code)
+    # This provides all table schemas, row counts, samples, file listings,
+    # and knowledge.md content so the agent can start solving immediately.
+    from data_agent_baseline.agents.data_index import build_data_index
+
+    data_index = build_data_index(task)
+
     return (
         f"Question: {task.question}\n"
+        "Final Answer Column Contract: Before calling `answer`, project your result table to "
+        "the minimal columns directly requested by the Question above. Do not include context, "
+        "filter, grouping, date, province, id, or code columns unless the Question explicitly "
+        "asks to return them. Preserve matching rows with null requested values; write those "
+        "cells as empty strings, not by dropping the rows.\n"
         "All tool file paths are relative to the task context directory. "
         "When you have the final table, call the `answer` tool.\n\n"
+        f"{data_index}\n\n"
         f"## Dynamic Task Guidance\n\n{dynamic_guidance}"
     )
 
