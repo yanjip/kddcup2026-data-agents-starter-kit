@@ -3,8 +3,10 @@ from __future__ import annotations
 import asyncio
 import csv
 import json
+import logging
 import math
 import multiprocessing
+import queue as queue_lib
 import re
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -19,6 +21,8 @@ from data_agent_baseline.agents.orchestrator import OrchestratorAgent, Orchestra
 from data_agent_baseline.benchmark.dataset import DABenchPublicDataset
 from data_agent_baseline.config import AppConfig
 from data_agent_baseline.tools.registry import ToolRegistry, create_default_tool_registry
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -136,6 +140,74 @@ def _failure_run_result_payload(task_id: str, failure_reason: str) -> dict[str, 
     }
 
 
+def _partial_trace_path(task_output_dir: Path | None) -> Path | None:
+    if task_output_dir is None:
+        return None
+    return task_output_dir / ".trace.partial.json"
+
+
+def _subprocess_result_path(task_output_dir: Path | None) -> Path | None:
+    if task_output_dir is None:
+        return None
+    return task_output_dir / ".run_result.json"
+
+
+def _latest_successful_answer_from_steps(payload: dict[str, Any]) -> dict[str, Any] | None:
+    steps = payload.get("steps")
+    if not isinstance(steps, list):
+        return None
+
+    for step in reversed(steps):
+        if not isinstance(step, dict):
+            continue
+        if step.get("action") != "answer" or not step.get("ok"):
+            continue
+        action_input = step.get("action_input")
+        if not isinstance(action_input, dict):
+            continue
+        columns = action_input.get("columns")
+        rows = action_input.get("rows")
+        if isinstance(columns, list) and isinstance(rows, list):
+            return {"columns": list(columns), "rows": list(rows)}
+    return None
+
+
+def _failure_run_result_from_partial_trace(
+    *,
+    task_id: str,
+    failure_reason: str,
+    task_output_dir: Path | None,
+) -> dict[str, Any]:
+    partial_trace_path = _partial_trace_path(task_output_dir)
+    if partial_trace_path is None or not partial_trace_path.exists():
+        return _failure_run_result_payload(task_id, failure_reason)
+
+    try:
+        payload = json.loads(partial_trace_path.read_text())
+    except Exception:
+        return _failure_run_result_payload(task_id, failure_reason)
+
+    if not isinstance(payload, dict):
+        return _failure_run_result_payload(task_id, failure_reason)
+
+    payload["task_id"] = task_id
+    latest_answer = _latest_successful_answer_from_steps(payload)
+    if latest_answer is not None:
+        payload["answer"] = latest_answer
+    payload["failure_reason"] = failure_reason
+    payload["succeeded"] = False
+    return payload
+
+
+async def _close_model_adapter_safely(model_adapter: Any, *, timeout_seconds: float = 5) -> None:
+    if not hasattr(model_adapter, "close"):
+        return
+    try:
+        await asyncio.wait_for(model_adapter.close(), timeout=timeout_seconds)
+    except asyncio.TimeoutError:
+        logger.warning("Timed out while closing model adapter; preserving completed task result.")
+
+
 async def _run_single_task_core_async(
     *,
     task_id: str,
@@ -158,14 +230,14 @@ async def _run_single_task_core_async(
             max_subagent_steps=config.agent.max_subagent_steps,
             max_subagents=config.agent.max_subagents,
         ),
+        trace_snapshot_path=_partial_trace_path(task_output_dir),
     )
     try:
         run_result = await agent.run(task)
         return run_result.to_dict()
     finally:
         # 关闭 model adapter 以防止 'Event loop is closed' 警告
-        if hasattr(model_adapter, 'close'):
-            await model_adapter.close()
+        await _close_model_adapter_safely(model_adapter)
 
 
 def _run_single_task_core(
@@ -191,6 +263,7 @@ def _run_single_task_core(
             config=config,
             model=model,
             tools=tools,
+            task_output_dir=task_output_dir,
         ))
     finally:
         os.chdir(original_cwd)
@@ -203,6 +276,18 @@ def _run_single_task_in_subprocess(task_id: str, config: AppConfig, queue: multi
     import traceback
     try:
         result = _run_single_task_core(task_id=task_id, config=config, task_output_dir=task_output_dir)
+        result_path = _subprocess_result_path(task_output_dir)
+        if result_path is not None:
+            result_path.parent.mkdir(parents=True, exist_ok=True)
+            _write_json(result_path, result)
+            queue.put(
+                {
+                    "ok": True,
+                    "result_path": result_path.as_posix(),
+                }
+            )
+            queue.close()
+            return
         queue.put(
             {
                 "ok": True,
@@ -217,6 +302,34 @@ def _run_single_task_in_subprocess(task_id: str, config: AppConfig, queue: multi
                 "error": error_msg,
             }
         )
+    finally:
+        try:
+            queue.close()
+        except Exception:
+            pass
+
+
+def _read_subprocess_run_result(result: dict[str, Any], task_id: str, task_output_dir: Path | None) -> dict[str, Any]:
+    if result.get("ok"):
+        if isinstance(result.get("run_result"), dict):
+            return dict(result["run_result"])
+
+        result_path = result.get("result_path")
+        if isinstance(result_path, str):
+            try:
+                payload = json.loads(Path(result_path).read_text())
+                if isinstance(payload, dict):
+                    return payload
+            except Exception as exc:
+                logger.warning("Failed to read subprocess result sidecar: %s", exc)
+
+        return _failure_run_result_from_partial_trace(
+            task_id=task_id,
+            failure_reason="Task completed but the subprocess result sidecar could not be read.",
+            task_output_dir=task_output_dir,
+        )
+
+    return _failure_run_result_payload(task_id, f"Task failed with uncaught error: {result['error']}")
 
 
 def _run_single_task_with_timeout(*, task_id: str, config: AppConfig, task_output_dir: Path | None = None) -> dict[str, Any]:
@@ -238,21 +351,28 @@ def _run_single_task_with_timeout(*, task_id: str, config: AppConfig, task_outpu
         if process.is_alive():
             process.kill()
             process.join()
-        return _failure_run_result_payload(task_id, f"Task timed out after {timeout_seconds} seconds.")
+        return _failure_run_result_from_partial_trace(
+            task_id=task_id,
+            failure_reason=f"Task timed out after {timeout_seconds} seconds.",
+            task_output_dir=task_output_dir,
+        )
 
-    if queue.empty():
+    try:
+        result = queue.get(timeout=1.0)
+    except queue_lib.Empty:
         exit_code = process.exitcode
         if exit_code not in (None, 0):
             return _failure_run_result_payload(
                 task_id,
                 f"Task exited unexpectedly with exit code {exit_code}.",
             )
-        return _failure_run_result_payload(task_id, "Task exited without returning a result.")
+        return _failure_run_result_from_partial_trace(
+            task_id=task_id,
+            failure_reason="Task exited without returning a result.",
+            task_output_dir=task_output_dir,
+        )
 
-    result = queue.get()
-    if result.get("ok"):
-        return dict(result["run_result"])
-    return _failure_run_result_payload(task_id, f"Task failed with uncaught error: {result['error']}")
+    return _read_subprocess_run_result(result, task_id, task_output_dir)
 
 
 def _write_task_outputs(task_id: str, run_output_dir: Path, run_result: dict[str, Any]) -> TaskRunArtifacts:
@@ -260,6 +380,12 @@ def _write_task_outputs(task_id: str, run_output_dir: Path, run_result: dict[str
     task_output_dir.mkdir(parents=True, exist_ok=True)
     trace_path = task_output_dir / "trace.json"
     _write_json(trace_path, run_result)
+    partial_trace_path = _partial_trace_path(task_output_dir)
+    if partial_trace_path is not None:
+        partial_trace_path.unlink(missing_ok=True)
+    subprocess_result_path = _subprocess_result_path(task_output_dir)
+    if subprocess_result_path is not None:
+        subprocess_result_path.unlink(missing_ok=True)
 
     prediction_csv_path: Path | None = None
     answer = run_result.get("answer")

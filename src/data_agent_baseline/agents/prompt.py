@@ -67,6 +67,22 @@ CORE_PROMPT = """
 """.strip()
 
 
+EVIDENCE_AND_CODE_RELIABILITY_PROMPT = """
+## Evidence Grounding and Code Reliability
+
+1. Treat every file path, table name, column name, enum value, threshold, and formula as unknown until it appears in `list_context`, the unified data index, `knowledge.md`, schema inspection, or tool output.
+2. Never invent missing files, columns, tables, categories, or answer rows. If the expected source is absent, search alternative canonical sources (`db/`, `csv/`, `json/`, `doc/`, `knowledge.md`) and state the concrete evidence in `thought`.
+3. Before filtering on a column or enum value, verify it exists and print compact diagnostics such as available columns, row counts, distinct values, min/max dates, or sample matching rows.
+4. If a result is empty, do not immediately answer empty. First check whether the field mapping, date format, join key, source table, or null handling is wrong.
+5. For `execute_python`, send only raw Python code in `action_input.code`; do not include markdown fences, prose, JSON, or shell commands inside the code string.
+6. Keep Python snippets self-contained: include all imports, define all variables before use, use exact relative paths, and avoid relying on state from prior `execute_python` calls.
+7. After every non-trivial Python extraction, print enough diagnostics to validate correctness: source path/table, input row count, filtered row count, output row count, and 3-5 representative rows or keys.
+8. When Python raises `SyntaxError`, fix the exact reported line/column. Do not retry the same code. Common fixes: close brackets/quotes, escape backslashes in regex strings, remove markdown fences, and avoid pasting JSON around Python code.
+9. Prefer simple, explicit Python over clever one-liners. Small models make fewer syntax mistakes with short named variables, step-by-step filters, and printed intermediate checks.
+10. Only call `answer` from verified tool results. Do not answer from memory, domain intuition, examples, or a guessed schema.
+""".strip()
+
+
 OUTPUT_PROMPT = """
 ## Final Output Discipline
 
@@ -89,9 +105,13 @@ OUTPUT_PROMPT = """
 17. If the question says "amounts" (plural, 金额), strongly consider that multiple rows of data may be expected. Do not collapse multiple matching records into a single row unless the question explicitly asks for aggregation (sum, total, average, etc.).
 18. CRITICAL: Do NOT add `WHERE metric IS NOT NULL`, `.dropna()`, `.notna()` filters, or equivalent filtering on a final returned column unless the question explicitly asks for non-null records. If a matching record has a missing requested value, keep the row and output an empty string for that cell.
 19. For aggregate outputs, preserve the aggregate column label produced by the chosen source/query (for example `COUNT(*)`, `count(*)`, or `AVG(cost)`) unless the question explicitly asks for a different column name.
+20. Unit conversion must follow `knowledge.md` database conventions. If knowledge.md says monetary fields are in 百万元 and a document source says 亿元, multiply by 100; do not convert to 元 unless the question explicitly asks for 元.
+21. For GDP questions asking for 国内生产总值 plus 第一/第二/第三产业国内生产总值, return one wide source-grain row with exactly `GDP`, `PrimaryIndustryGDP`, `SecondIndustryGDP`, `ThirdIndustryGDP`. Do not reshape into `Industry, Value`.
+22. If a requested output phrase maps to a schema/knowledge.md column in the joined source, return the value from that column, not a looser alias from another source. For example, if the schema defines a canonical abbreviation/name/status column for the requested field, project that canonical column after joining instead of a narrative synonym or longer display name.
 """.strip()
 
-# 18. Unit conversion: If the source data stores values in 亿元 (100M CNY) but the question does NOT explicitly mention 亿元 as the answer unit, assume the expected answer unit is 元 (the base unit). Convert by multiplying values by 10^8 (100,000,000). For example, 347.06 亿元 = 34,706,000,000 元. Always check whether the question expects values in 元 or 亿元 before submitting.
+# Unit conversion: Follow knowledge.md/database unit conventions. If schema says 百万元
+# and document source text says 亿元, multiply by 100. Convert to 元 only when requested.
 
 KNOWLEDGE_PROMPT = """
 ## knowledge.md Usage
@@ -177,7 +197,7 @@ DOCUMENT_PROMPT = """
 10. **CRITICAL: Structured data extraction from narrative documents** — When a document contains data in narrative/prose form rather than tables:
    a. Use `read_pdf`/`read_doc` for a small preview to learn the structure, not to load the whole document into the conversation.
    b. For PDFs, use `save_pdf_to_markdown` and then `execute_python` to scan the saved markdown or original PDF text programmatically.
-   c. Let Python process the full document and print compact outputs: section boundaries, extraction counts, missing keys, 5-10 representative raw snippets, and the final table.
+   c. If records are identified by stable markers such as record/entry/case/记录/档案/条目, call `extract_document_record_groups` before writing custom regex. Use its grouped records, day values, identifier numbers, and compact previews as the source-grain table scaffold. If you need aliases/names, inspect a few previews and pass explicit `candidate_alias_patterns` / `candidate_name_patterns` learned from this document.
    d. Extract ALL matching records, not just a few — systematically go through the document content.
    e. If the document has sections or paragraphs separated by blank lines, process each section independently by asking the LLM to find patterns.
    f. When numeric values need conversion (e.g., "40,755,680.17 元" → 40755680.17), use a small `execute_python` snippet for the conversion after the LLM has identified which values to extract.
@@ -186,6 +206,9 @@ DOCUMENT_PROMPT = """
 11. **When SQLite table is missing but knowledge.md references it:** The data is likely in a document with the same name. Use `read_pdf` (for PDFs) or `read_doc` (for text/md files) to extract the fields that knowledge.md says the table should have. Only fall back to `execute_python` if the file is too large for these tools.
 12. **Document extraction completeness checks are mandatory:**
    - Never limit extraction to guessed page ranges such as "first 5 pages" unless you first print evidence that the section ends there.
+   - If a document is standing in for a table named in knowledge.md, reconstruct the table at the source row grain before filtering. First enumerate all stable record identifiers/entry identifiers in the document, group every paragraph or section with the same identifier, then extract the knowledge.md columns from the grouped text. Prefer `extract_document_record_groups` for this grouping step, passing document-specific candidate extraction patterns only after you have observed them in the source text.
+   - Do not decide that only a handful of rows match just because one exact phrase appears a handful of times. For semantic fields such as durations, statuses, names, levels, or amounts, search all wording variants in every grouped record, inspect misses, and print total record groups, rows with each required field, and filtered rows.
+   - When joining grouped document records to a structured table/JSON, use the grouped record's identifier numbers and candidate aliases/names only as join keys. Return the requested canonical output values from the structured source columns after the join, not whichever alias happened to appear first in the narrative text.
    - When joining extracted keys from one section to values from another section, print counts for each side and the merged count.
    - If one side has more distinct entity keys than the other, or merged count is smaller than either side, STOP and inspect missing keys before computing the final answer.
    - Do not use a CSV or table produced by a failed/partial extraction step as final evidence unless you have independently verified that it contains all expected matching records.
@@ -206,8 +229,8 @@ This task likely involves large text/markdown files.
 5. For narrative documents such as medical records or lab reports, process line by line and extract structured patient IDs, dates, numeric values, and descriptors. Do not rely on one fragile regex over a truncated preview.
 6. **CRITICAL: When knowledge.md references a table that doesn't exist in SQLite but a doc/ file with the same name exists:**
    a. Do not load the full document into the LLM context. Use `read_doc`/`read_pdf` for orientation; for full coverage, use `save_pdf_to_markdown` plus `execute_python`.
-   b. Split the document into paragraphs/sections for systematic processing
-   c. For each paragraph, extract all numeric values, percentages, dates, and entity identifiers
+   b. If the document has stable record/entity identifiers, use `extract_document_record_groups` to group sections by identifier before filtering
+   c. For each grouped record, extract all numeric values, percentages, dates, names, statuses, and entity identifiers needed by the knowledge.md columns
    d. Map extracted values to the column names that knowledge.md says the table should have
    e. Build a pandas DataFrame or list of dicts from the extracted data
    f. Filter/query the DataFrame to answer the question
@@ -334,6 +357,8 @@ DATA_SOURCE_SELECTION_PROMPT = """
    - Do NOT substitute a similar-looking table by intuition. A table whose name only partially overlaps may represent a different grain, time window, entity, or metric.
    - If the exact table is available only as `doc/<table>.md` or `doc/<table>.pdf`, parse that document and join the extracted records to DB tables as needed.
    - For category distributions from document-backed tables, first build the qualifying entity set from the exact source, then group/join attributes such as education.
+   - Never replace a knowledge.md exact metric with a similarly named metric from another table. If the exact table is document-backed, parse the matching document source instead of substituting a nearby SQLite/CSV/JSON table.
+   - When the question asks for a distribution of entities satisfying a threshold, count the entity rows from the exact source at the source grain. Do not sum repeated time-window, category, product-type, snapshot, or performance rows unless knowledge.md explicitly defines that aggregation.
 
 5. **When in doubt, verify multiple sources**:
    - If multiple files have similar columns, compare them
@@ -548,6 +573,7 @@ def build_dynamic_guidance(task: PublicTask) -> str:
     suffixes = profile.suffixes
 
     sections: list[str] = [
+        EVIDENCE_AND_CODE_RELIABILITY_PROMPT,
         OUTPUT_PROMPT,
         CORE_PROMPT,
         RELATIONAL_LOGIC_PROMPT,
@@ -583,9 +609,12 @@ def build_dynamic_guidance(task: PublicTask) -> str:
 
     if profile.has_large_doc or (
         task.difficulty.lower() in {"hard", "extreme"}
-        and _has_any(
-            question_lower,
-            ("patient", "laboratory", "medical record", "markdown", "text file", "document"),
+        and (
+            profile.has_document
+            or _has_any(
+                question_lower,
+                ("patient", "laboratory", "medical record", "markdown", "text file", "document"),
+            )
         )
     ):
         sections.append(LARGE_DOCUMENT_PROMPT)
@@ -697,9 +726,9 @@ def build_orchestrator_system_prompt(max_subagents: int, difficulty: str = "hard
     mandatory_subagent_section = ""
     if is_hard_or_extreme:
         mandatory_subagent_section = f"""
-## Mandatory SubAgent Usage
+## Controlled SubAgent Usage
 
-This is a high-difficulty task (difficulty: {difficulty}). Use at least one sub-agent when there are independent data sources, large documents, competing hypotheses, or cross-validation work streams.
+This is a high-difficulty task (difficulty: {difficulty}). Use sub-agents when there are clearly independent data sources, large documents, competing hypotheses, or cross-validation work streams. If you appear stuck after several main steps, the runtime may queue one bounded audit sub-agent; treat it as a cross-check, not as a replacement for your own verified evidence.
 
 You have {max_subagents} sub-agents available. Fork them in sequence; the runtime will execute queued sub-agents in parallel.
 """.strip()

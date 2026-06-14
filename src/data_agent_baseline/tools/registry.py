@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import math
 import re
+from pathlib import Path
 from typing import Any, Callable
 
 from data_agent_baseline.benchmark.schema import AnswerTable, PublicTask
@@ -48,6 +49,8 @@ CONTEXT_ONLY_ANSWER_COLUMNS = {
     "代码",
 }
 
+ANSWER_VALIDATION_CONTEXT_KEY = "__validation_context"
+
 
 @dataclass(frozen=True, slots=True)
 class ToolSpec:
@@ -88,6 +91,149 @@ def _read_doc(task: PublicTask, action_input: dict[str, Any]) -> ToolExecutionRe
     path = str(action_input["path"])
     max_chars = int(action_input.get("max_chars", 100000))
     return ToolExecutionResult(ok=True, content=read_doc_preview(task, path, max_chars=max_chars))
+
+
+def _clean_candidate_text(value: str) -> str:
+    cleaned = re.sub(r"\s+", "", value.strip(" “”\"'：:，,。；;"))
+    return cleaned.strip(" “”\"'：:，,。；;")
+
+
+def _dedupe_preserve_order(values: list[str]) -> list[str]:
+    seen: set[str] = set()
+    deduped: list[str] = []
+    for value in values:
+        cleaned = _clean_candidate_text(value)
+        if not cleaned or cleaned in seen:
+            continue
+        seen.add(cleaned)
+        deduped.append(cleaned)
+    return deduped
+
+
+def _coerce_pattern_list(value: Any) -> list[str]:
+    if value is None:
+        return []
+    if isinstance(value, str):
+        return [value] if value.strip() else []
+    if isinstance(value, list):
+        return [str(item) for item in value if str(item).strip()]
+    return []
+
+
+def _extract_document_candidates_from_patterns(text: str, patterns: list[str]) -> list[str]:
+    candidates: list[str] = []
+    for pattern in patterns:
+        try:
+            regex = re.compile(pattern)
+        except re.error:
+            continue
+        for match in regex.finditer(text):
+            if match.groups():
+                candidates.extend(group for group in match.groups() if group is not None)
+            else:
+                candidates.append(match.group(0))
+    return _dedupe_preserve_order(candidates)
+
+
+def _extract_document_record_groups(task: PublicTask, action_input: dict[str, Any]) -> ToolExecutionResult:
+    path = str(action_input["path"])
+    document_path = resolve_context_path(task, path)
+    text = document_path.read_text(encoding="utf-8", errors="replace")
+
+    record_pattern = str(
+        action_input.get("record_pattern")
+        or r"(?:record|entry|case|记录|档案|条目)\s*([A-Za-z0-9_-]+)"
+    )
+    try:
+        record_re = re.compile(record_pattern, flags=re.IGNORECASE)
+    except re.error as exc:
+        return ToolExecutionResult(
+            ok=False,
+            content={"success": False, "error": f"Invalid record_pattern: {exc}"},
+        )
+
+    paragraphs = [part.strip() for part in re.split(r"\n\s*\n+", text) if part.strip()]
+    grouped: dict[str, list[str]] = {}
+    for paragraph in paragraphs:
+        match = record_re.search(paragraph)
+        if not match:
+            continue
+        record_id = str(next((group for group in match.groups() if group), match.group(0))).strip()
+        grouped.setdefault(record_id, []).append(paragraph)
+
+    day_threshold_raw = action_input.get("day_threshold")
+    day_threshold = int(day_threshold_raw) if day_threshold_raw not in (None, "") else None
+    filter_by_day_threshold = bool(action_input.get("filter_by_day_threshold", False))
+    max_records = int(action_input.get("max_records", 80))
+    text_chars = int(action_input.get("text_chars", 240))
+    include_text = bool(action_input.get("include_text", False))
+    candidate_alias_patterns = _coerce_pattern_list(action_input.get("candidate_alias_patterns"))
+    candidate_name_patterns = _coerce_pattern_list(action_input.get("candidate_name_patterns"))
+
+    records: list[dict[str, Any]] = []
+    for record_id, parts in grouped.items():
+        grouped_text = "\n".join(parts)
+        day_values = [int(value) for value in re.findall(r"(\d+)\s*天", grouped_text)]
+        max_day_value = max(day_values) if day_values else None
+        candidate_aliases = _extract_document_candidates_from_patterns(
+            grouped_text, candidate_alias_patterns
+        )
+        candidate_names = _extract_document_candidates_from_patterns(
+            grouped_text, candidate_name_patterns
+        )
+        identifier_numbers = _dedupe_preserve_order(
+            re.findall(r"\b\d{4,12}\b", grouped_text)
+        )[:20]
+        candidate_join_values = _dedupe_preserve_order(
+            candidate_aliases + candidate_names + identifier_numbers
+        )
+        over_threshold = (
+            day_threshold is not None
+            and max_day_value is not None
+            and max_day_value > day_threshold
+        )
+        record = {
+            "record_id": record_id,
+            "paragraph_count": len(parts),
+            "day_values": day_values,
+            "max_day_value": max_day_value,
+            "over_day_threshold": over_threshold if day_threshold is not None else None,
+            "candidate_aliases": candidate_aliases[:8],
+            "candidate_names": candidate_names[:8],
+            "identifier_numbers": identifier_numbers,
+            "candidate_join_values": candidate_join_values[:30],
+            "text_preview": grouped_text[:text_chars],
+        }
+        if include_text:
+            record["text"] = grouped_text
+        records.append(record)
+
+    def _record_sort_key(record: dict[str, Any]) -> tuple[int, Any]:
+        record_id = str(record["record_id"])
+        return (0, int(record_id)) if record_id.isdigit() else (1, record_id)
+
+    records.sort(key=_record_sort_key)
+    selected_records = [
+        record
+        for record in records
+        if not filter_by_day_threshold or record.get("over_day_threshold") is True
+    ]
+
+    content = {
+        "success": True,
+        "path": path,
+        "record_count": len(records),
+        "records_with_day_count": sum(1 for record in records if record["day_values"]),
+        "records_over_day_threshold_count": (
+            sum(1 for record in records if record.get("over_day_threshold") is True)
+            if day_threshold is not None
+            else None
+        ),
+        "returned_record_count": min(len(selected_records), max_records),
+        "truncated": len(selected_records) > max_records,
+        "records": selected_records[:max_records],
+    }
+    return ToolExecutionResult(ok=True, content=content)
 
 
 def _read_pdf(task: PublicTask, action_input: dict[str, Any]) -> ToolExecutionResult:
@@ -282,7 +428,7 @@ def _normalize_answer_input(action_input: dict[str, Any], context_dir: Any = Non
                                 except (ValueError, TypeError):
                                     parsed_row.append(val if val else None)
                             rows.append([_normalize_empty_answer_cell(value) for value in parsed_row])
-                if columns and rows:
+                if columns:
                     logger.info(f"Successfully read {len(columns)} columns and {len(rows)} rows from file")
                     return columns, rows
                 else:
@@ -341,12 +487,195 @@ def _normalize_answer_input(action_input: dict[str, Any], context_dir: Any = Non
         (str(key), value)
         for key, value in normalized.items()
         if key not in {"thought", "action", "action_input", "columns", "rows", "data"}
+        and key != ANSWER_VALIDATION_CONTEXT_KEY
         and _is_scalar_answer_value(value)
     ]
     if scalar_items:
         return [key for key, _ in scalar_items], [[value for _, value in scalar_items]]
 
     raise ValueError("answer.columns must be a non-empty list of strings.")
+
+
+def _validation_context_to_text(validation_context: Any) -> str:
+    if validation_context is None:
+        return ""
+    if isinstance(validation_context, str):
+        return validation_context
+    if isinstance(validation_context, dict):
+        parts: list[str] = []
+        for key, value in validation_context.items():
+            if str(key).lower() == "thought":
+                continue
+            parts.append(f"{key}: {_validation_context_to_text(value)}")
+        return "\n".join(parts)
+    if isinstance(validation_context, list):
+        return "\n".join(_validation_context_to_text(item) for item in validation_context)
+    return str(validation_context)
+
+
+def _extract_expected_answer_row_count(validation_context: Any) -> int | None:
+    text = _validation_context_to_text(validation_context)
+    if not text:
+        return None
+
+    patterns = [
+        r"\bexpected[_\s-]*(?:row[_\s-]*)?count\b\s*[:=]\s*(\d+)",
+        r"\bsource[_\s-]*(?:row[_\s-]*)?count\b\s*[:=]\s*(\d+)",
+        r"\bkeyword[_\s-]*(?:count|occurrences?)\b\s*[:=]\s*(\d+)",
+        r"\b(?:row|record|value)s?\s+in\s+source\b\s*[:=]\s*(\d+)",
+        r"\b(?:rows|records|values)\s+with\b[^\r\n\\:=]{0,120}[:=]\s*(\d+)",
+        r"\b(?:need|needs|needed|require|required|requires|should\s+be|must\s+be)\s+(\d+)\s+(?:row|record|value)s?\b",
+        r"\b(?:appears?|occurs?|matched|found)\s+(\d+)\s+times\b",
+        r"\b(?:found|matched|detected)\s+(\d+)\s+[\w\s-]{0,80}?(?:occurrences?|mentions?)\b",
+        r"\b(\d+)\s+(?:keyword\s+)?occurrences?\b",
+        r"\btotal\s+(?:filtered|qualified|matching|matched|result|final)\s+(?:rows?|records?|values?)\b[^\r\n\\:=]{0,80}[:=]\s*(\d+)",
+        r"\b(?:filtered|qualified|matching|matched|result|final)\s+(?:rows?|records?|values?)\b[^\r\n\\:=]{0,80}[:=]\s*(\d+)",
+        r"\b(?:rows?|records?|values?)\s+after\s+filter(?:ing)?\b[^\r\n\\:=]{0,80}[:=]\s*(\d+)",
+        r"\btotal\s+(?:rows?|records?|values?)\s+extracted\b\s*[:=]\s*(\d+)",
+        r"\bfound\s+(\d+)\s+unique\s+[\w\s-]{0,40}?(?:ids?|keys?|units?|records?)\b",
+        r"(?:预计|期望|应有|应该有|需要|源|来源|关键词|出现次数|匹配次数|记录数|行数)\D{0,20}(\d+)\s*(?:行|条|次|个|rows?|records?|values?)\b",
+    ]
+    candidates: list[int] = []
+    for pattern in patterns:
+        for match in re.finditer(pattern, text, flags=re.IGNORECASE):
+            try:
+                value = int(match.group(1))
+            except (IndexError, ValueError):
+                continue
+            if value > 0:
+                candidates.append(value)
+
+    if not candidates:
+        return None
+    return max(candidates)
+
+
+def _validate_answer_completeness(
+    action_input: dict[str, Any],
+    rows: list[list[Any]],
+) -> ToolExecutionResult | None:
+    expected_count = _extract_expected_answer_row_count(
+        action_input.get(ANSWER_VALIDATION_CONTEXT_KEY)
+    )
+    if expected_count is None or len(rows) >= expected_count:
+        return None
+
+    return ToolExecutionResult(
+        ok=False,
+        content={
+            "status": "blocked",
+            "reason": "answer_row_count_below_expected_source_count",
+            "message": (
+                "Completeness guard blocked final answer: recent tool output indicates "
+                f"at least {expected_count} source/keyword rows, but answer has only {len(rows)} row(s). "
+                "Continue extraction until all matching records are included; do not submit a partial table."
+            ),
+            "expected_min_row_count": expected_count,
+            "answer_row_count": len(rows),
+        },
+        is_terminal=False,
+    )
+
+
+def _load_knowledge_column_names(context_dir: Any) -> list[str]:
+    if context_dir is None:
+        return []
+    knowledge_path = Path(str(context_dir)) / "knowledge.md"
+    if not knowledge_path.exists():
+        return []
+
+    try:
+        text = knowledge_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+
+    columns: list[str] = []
+    for line in text.splitlines():
+        match = re.match(r"\|\s*`([^`]+)`\s*\|", line)
+        if not match:
+            continue
+        column = match.group(1).strip()
+        if not column or column.lower() == "column":
+            continue
+        if column not in columns:
+            columns.append(column)
+    return columns
+
+
+def _question_column_aliases(question: str) -> set[str]:
+    question_lower = question.lower()
+    aliases: set[str] = set()
+    phrase_aliases = {
+        "国内生产总值": {"gdp"},
+        "gdp": {"gdp"},
+        "第一产业": {"primaryindustrygdp"},
+        "第二产业": {"secondindustrygdp"},
+        "第三产业": {"thirdindustrygdp"},
+        "准备金存款": {"depositswithcentralbank"},
+        "央行存款": {"depositswithcentralbank"},
+        "存放中央银行": {"depositswithcentralbank"},
+        "depositswithcentralbank": {"depositswithcentralbank"},
+        "deposits with central bank": {"depositswithcentralbank"},
+    }
+    for phrase, mapped_aliases in phrase_aliases.items():
+        if phrase in question_lower or phrase in question:
+            aliases.update(mapped_aliases)
+    if "第一二三产业" in question or "一二三产业" in question:
+        aliases.update({"primaryindustrygdp", "secondindustrygdp", "thirdindustrygdp"})
+    return aliases
+
+
+def _expected_columns_for_question(question: str, context_dir: Any = None) -> list[str] | None:
+    knowledge_columns = _load_knowledge_column_names(context_dir)
+    if not knowledge_columns:
+        return None
+
+    requested_aliases = _question_column_aliases(question)
+    if not requested_aliases:
+        return None
+
+    expected: list[str] = []
+    for column in knowledge_columns:
+        normalized_column = _normalize_column_name(column)
+        if normalized_column in requested_aliases:
+            expected.append(column)
+
+    return expected or None
+
+
+def _columns_match_expected(columns: list[str], expected_columns: list[str]) -> bool:
+    if len(columns) != len(expected_columns):
+        return False
+    normalized_columns = [_normalize_column_name(column) for column in columns]
+    normalized_expected = [_normalize_column_name(column) for column in expected_columns]
+    return normalized_columns == normalized_expected
+
+
+def _validate_answer_column_contract(
+    question: str,
+    columns: list[str],
+    context_dir: Any = None,
+) -> ToolExecutionResult | None:
+    expected_columns = _expected_columns_for_question(question, context_dir)
+    if expected_columns is None or _columns_match_expected(columns, expected_columns):
+        return None
+
+    return ToolExecutionResult(
+        ok=False,
+        content={
+            "status": "blocked",
+            "reason": "answer_columns_do_not_match_expected_metric_contract",
+            "message": (
+                "Column contract guard blocked final answer: the question maps to "
+                f"columns {expected_columns}, but answer columns are {columns}. "
+                "Return the source-grain wide records with exactly the requested metric columns; "
+                "do not submit a long Industry/Value table or extra context columns."
+            ),
+            "expected_columns": expected_columns,
+            "answer_columns": columns,
+        },
+        is_terminal=False,
+    )
 
 
 def _normalize_column_name(column: str) -> str:
@@ -502,11 +831,23 @@ def _answer(task: PublicTask, action_input: dict[str, Any]) -> ToolExecutionResu
             raise ValueError("Each answer row must match the number of columns.")
         normalized_rows.append([_normalize_empty_answer_cell(value) for value in row])
 
+    column_contract_error = _validate_answer_column_contract(
+        task.question,
+        list(columns),
+        task.context_dir,
+    )
+    if column_contract_error is not None:
+        return column_contract_error
+
     columns, normalized_rows, dropped_columns = _project_answer_columns_for_question(
         task.question,
         list(columns),
         normalized_rows,
     )
+    completeness_error = _validate_answer_completeness(action_input, normalized_rows)
+    if completeness_error is not None:
+        return completeness_error
+
     answer = AnswerTable(columns=list(columns), rows=normalized_rows)
     content: dict[str, Any] = {
         "status": "submitted",
@@ -572,9 +913,11 @@ def create_default_tool_registry(include_fork_subagent: bool = True) -> ToolRegi
             description="[TERMINAL] Submit the final answer table. This is the only valid terminating action. You can provide either: 1) Directly pass 'columns' and 'rows' data, or 2) Pass a file path using 'path', 'table_path', or 'csv_path' parameter to load from a CSV file.\n\n"
                        "BEFORE CALLING answer, CRITICAL VERIFICATION:\n"
                        "1. Column names MUST match EXACTLY what the question asks — NO extra columns (no IDs, codes, or intermediate fields)\n"
-                       "2. Units: if source data is in 亿元 but the expected answer is in 元, multiply all values by 10^8 (100,000,000)\n"
+                       "2. Units: follow knowledge.md/database unit conventions. If the schema says monetary fields are 百万元 and a document source says 亿元, multiply by 100; do not convert to 元 unless the question explicitly asks for 元.\n"
                        "3. Return ONLY the explicitly requested columns — e.g., if question asks for 'fund name and growth rate', do NOT include fund code\n"
-                       "4. Full precision for numeric values; do NOT round unless the question explicitly specifies",
+                       "4. Full precision for numeric values; do NOT round unless the question explicitly specifies\n"
+                       "5. Completeness guard: if recent tool output reports expected_count/source row count/keyword occurrences greater than your answer rows, answer will be blocked. Continue extraction until all records are present.\n"
+                       "6. For 'list data records' tasks, do NOT aggregate, group, deduplicate by year/category, or fill missing values with 0; preserve missing cells as empty strings.",
             input_schema={
                 "columns": ["column_name"],
                 "rows": [["value_1"]],
@@ -648,6 +991,26 @@ def create_default_tool_registry(include_fork_subagent: bool = True) -> ToolRegi
             description="[MODERATE] Read a text document inside context. Default max_chars=100000 gives you a large preview (100KB). Increase max_chars (up to 200000) to read larger files fully. For very large files (>200KB), use execute_python to process sections.",
             input_schema={"path": "relative/path/to/file.md", "max_chars": 100000},
         ),
+        "extract_document_record_groups": ToolSpec(
+            name="extract_document_record_groups",
+            description=(
+                "[EFFICIENT] Parse a narrative text/markdown document into grouped source records by stable "
+                "record identifiers such as record/entry/case/记录/档案/条目. Use this BEFORE writing custom "
+                "regex when a knowledge.md table is backed by a narrative document. It returns each grouped "
+                "record's paragraphs, day-number values, identifier numbers, and compact previews. If you need "
+                "candidate aliases/names, first inspect a few examples with read_doc, then pass explicit "
+                "`candidate_alias_patterns` or `candidate_name_patterns` learned from this document."
+            ),
+            input_schema={
+                "path": "doc/table_name.md",
+                "day_threshold": 1000,
+                "filter_by_day_threshold": True,
+                "max_records": 80,
+                "include_text": False,
+                "candidate_alias_patterns": ["regex with one capture group for aliases"],
+                "candidate_name_patterns": ["regex with one capture group for names"],
+            },
+        ),
         "read_json": ToolSpec(
             name="read_json",
             description="[COSTLY] Read a preview of a JSON file inside context. For large JSON files, use execute_python to parse and filter instead.",
@@ -691,6 +1054,7 @@ def create_default_tool_registry(include_fork_subagent: bool = True) -> ToolRegi
         "list_context": _list_context,
         "read_csv": _read_csv,
         "read_doc": _read_doc,
+        "extract_document_record_groups": _extract_document_record_groups,
         "read_json": _read_json,
         "read_pdf": _read_pdf,
         "save_pdf_to_markdown": _save_pdf_to_markdown,

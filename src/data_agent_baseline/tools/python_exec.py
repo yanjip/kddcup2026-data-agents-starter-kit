@@ -12,6 +12,59 @@ from pathlib import Path
 from typing import Any
 
 
+def _strip_code_fence(code: str) -> str:
+    stripped = code.strip()
+    if not stripped.startswith("```"):
+        return code
+
+    lines = stripped.splitlines()
+    if len(lines) >= 2 and lines[-1].strip() == "```":
+        return "\n".join(lines[1:-1]).strip()
+    return code
+
+
+def _syntax_error_payload(exc: SyntaxError) -> dict[str, Any]:
+    line = (exc.text or "").rstrip("\n")
+    pointer = ""
+    if exc.offset and exc.offset > 0:
+        pointer = " " * (exc.offset - 1) + "^"
+
+    details = [
+        f"{exc.__class__.__name__}: {exc.msg}",
+        f"line {exc.lineno}, column {exc.offset or 0}",
+    ]
+    if line:
+        details.append(line)
+    if pointer:
+        details.append(pointer)
+
+    return {
+        "success": False,
+        "output": "",
+        "stderr": "",
+        "error": "\n".join(details),
+        "error_type": exc.__class__.__name__,
+        "syntax_error": {
+            "message": exc.msg,
+            "lineno": exc.lineno,
+            "offset": exc.offset,
+            "line": line,
+        },
+        "hint": (
+            "Python code failed syntax validation before execution. Fix the exact line above. "
+            "Pass only raw Python code in the `code` field, without markdown fences."
+        ),
+    }
+
+
+def _validate_python_syntax(code: str) -> dict[str, Any] | None:
+    try:
+        compile(code, "<execute_python>", "exec")
+    except SyntaxError as exc:
+        return _syntax_error_payload(exc)
+    return None
+
+
 @contextlib.contextmanager
 def _capture_process_streams(stdout_path: Path, stderr_path: Path):
     original_stdout = sys.stdout
@@ -155,6 +208,11 @@ def _run_python_code(
 
 
 def execute_python_code(context_root: Path, code: str, *, timeout_seconds: int = 30, output_dir: Path | None = None) -> dict[str, Any]:
+    code = _strip_code_fence(code)
+    syntax_error = _validate_python_syntax(code)
+    if syntax_error is not None:
+        return syntax_error
+
     resolved_context_root = context_root.resolve()
     with tempfile.TemporaryDirectory() as temp_dir:
         stdout_path = Path(temp_dir) / "stdout.txt"

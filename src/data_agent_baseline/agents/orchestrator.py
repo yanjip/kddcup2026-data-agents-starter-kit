@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from data_agent_baseline.agents.context_compression import build_messages_with_compressed_steps
@@ -14,7 +16,11 @@ from data_agent_baseline.agents.prompt import (
     build_task_prompt,
 )
 from data_agent_baseline.agents.subagent import ForkRequest, ForkResult, SubAgent, SubAgentConfig
-from data_agent_baseline.tools.registry import ToolRegistry, create_default_tool_registry
+from data_agent_baseline.tools.registry import (
+    ANSWER_VALIDATION_CONTEXT_KEY,
+    ToolRegistry,
+    create_default_tool_registry,
+)
 from data_agent_baseline.benchmark.schema import AnswerTable, PublicTask
 
 logger = logging.getLogger(__name__)
@@ -100,15 +106,63 @@ class OrchestratorAgent:
         model: ModelAdapter,
         tools: ToolRegistry,
         config: OrchestratorAgentConfig,
+        trace_snapshot_path: Path | None = None,
     ) -> None:
         self.model = model
         self.tools = tools
         self.config = config
+        self.trace_snapshot_path = trace_snapshot_path
         self._subagents: list[SubAgent] = []
         self._state = OrchestratorRuntimeState()
+        self._current_task_id: str | None = None
         self._pending_subagent_requests: list[ForkRequest] = []  # 待执行的 subagent 请求
         self._subagent_results: dict[str, ForkResult] = {}  # subagent 执行结果
         self._consecutive_errors: list[dict[str, Any]] = []  # 连续错误追踪
+        self._repeat_action_counts: dict[str, int] = {}
+        self._pending_runtime_hints: list[str] = []
+
+    def _combined_steps(self) -> list[OrchestratorStepRecord]:
+        all_steps: list[OrchestratorStepRecord] = list(self._state.steps)
+        for subagent in self._subagents:
+            for step in subagent.state.steps:
+                all_steps.append(
+                    OrchestratorStepRecord(
+                        step_index=step.step_index,
+                        thought=step.thought,
+                        action=step.action,
+                        action_input=step.action_input,
+                        raw_response=step.raw_response,
+                        observation=step.observation,
+                        ok=step.ok,
+                        subagent_name=subagent.name,
+                    )
+                )
+        return all_steps
+
+    def _write_trace_snapshot(self) -> None:
+        if self.trace_snapshot_path is None or self._current_task_id is None:
+            return
+
+        payload = {
+            "task_id": self._current_task_id,
+            "answer": self._state.answer.to_dict() if self._state.answer is not None else None,
+            "steps": [step.to_dict() for step in self._combined_steps()],
+            "failure_reason": self._state.failure_reason,
+            "succeeded": self._state.answer is not None and self._state.failure_reason is None,
+            "subagent_count": len(self._subagents),
+            "partial_trace": True,
+        }
+        tmp_path = self.trace_snapshot_path.with_suffix(self.trace_snapshot_path.suffix + ".tmp")
+        try:
+            self.trace_snapshot_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2, default=str) + "\n")
+            tmp_path.replace(self.trace_snapshot_path)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Failed to write trace snapshot: %s", exc)
+
+    def _record_step(self, step: OrchestratorStepRecord) -> None:
+        self._state.steps.append(step)
+        self._write_trace_snapshot()
 
     def _filter_tool_descriptions(self, descriptions: str, remaining_slots: int) -> str:
         """当 subagent 槽位已满时，过滤掉 fork_subagent 工具描述"""
@@ -178,73 +232,78 @@ Use the information above from the video to help answer the question.
         messages = build_messages_with_compressed_steps(messages, self._state.steps)
 
         if self._subagents:
-            subagent_context = "\n\n## SubAgent Results (USE THESE for your final answer):\n"
+            subagent_context = "\n\n## SubAgent Results:\n"
             for subagent in self._subagents:
+                result = self._subagent_results.get(subagent.name)
                 subagent_context += f"\n### {subagent.name}\n"
                 subagent_context += f"Steps taken: {len(subagent.state.steps)}\n"
-                if subagent.state.answer:
-                    # 结构化展示 answer，方便 LLM 提取
+                if result and result.success and not result.is_partial and result.result:
+                    answer_dict = result.result.to_dict()
+                    subagent_context += "Status: SUCCESS\n"
+                    subagent_context += f"Result columns: {answer_dict.get('columns', [])}\n"
+                    subagent_context += f"Result rows: {answer_dict.get('rows', [])}\n"
+                elif result and result.is_partial:
+                    subagent_context += "Status: PARTIAL - diagnostic only, not an answer\n"
+                    if result.error:
+                        subagent_context += f"Error: {result.error}\n"
+                    if result.summary:
+                        subagent_context += f"Summary:\n{result.summary[:2000]}\n"
+                elif result and not result.success:
+                    subagent_context += f"Status: FAILED - {result.error or 'unknown error'}\n"
+                elif subagent.state.answer:
                     answer_dict = subagent.state.answer.to_dict()
-                    subagent_context += f"Status: SUCCESS\n"
+                    subagent_context += "Status: SUCCESS\n"
                     subagent_context += f"Result columns: {answer_dict.get('columns', [])}\n"
                     subagent_context += f"Result rows: {answer_dict.get('rows', [])}\n"
                 elif subagent.state.failure_reason:
                     subagent_context += f"Status: FAILED - {subagent.state.failure_reason}\n"
-                    # 尝试从失败 sub-agent 的最后成功步骤中抢救部分结果
-                    partial_outputs = []
-                    for step in reversed(subagent.state.steps):
-                        if step.action == "__error__":
-                            continue
-                        if step.action == "execute_python" and step.ok:
-                            obs = step.observation
-                            if isinstance(obs, dict) and isinstance(obs.get("content"), dict):
-                                output = obs["content"].get("output", "")
-                                if output.strip():
-                                    partial_outputs.append(f"  Step {step.step_index} ({step.action}) output:\n{output[:3000]}")
-                                    break  # 只取最后一个成功步骤
-                    if partial_outputs:
-                        subagent_context += "Partial results salvaged:\n" + "\n".join(partial_outputs) + "\n"
                 else:
-                    subagent_context += f"Status: INCOMPLETE\n"
-            subagent_context += "\nIMPORTANT: Use the successful SubAgent results above to compose your final answer. Do NOT ignore them.\n"
+                    subagent_context += "Status: INCOMPLETE\n"
+            subagent_context += (
+                "\nIMPORTANT: Only SUCCESS SubAgent results are authoritative. "
+                "PARTIAL/FAILED SubAgents are diagnostics only; do not treat their output as a final dataset.\n"
+            )
             messages.append(ModelMessage(role="user", content=subagent_context))
+
+        if self._pending_runtime_hints:
+            messages.append(
+                ModelMessage(
+                    role="user",
+                    content="\n\n".join(self._pending_runtime_hints[-3:]),
+                )
+            )
+            self._pending_runtime_hints.clear()
 
         return messages
 
-    def _filter_messages_for_subagent(self, messages: list[ModelMessage]) -> list[ModelMessage]:
-        """过滤消息列表，移除会让 SubAgent 误认自己是主 agent 的内容。
-
-        具体移除：
-        1. Orchestrator 的 system prompt（SubAgent 有自己的 system prompt）
-        2. 所有包含 fork_subagent 调用的历史记录（assistant + 对应 observation）
-        """
-        filtered: list[ModelMessage] = []
-        i = 0
-        while i < len(messages):
-            msg = messages[i]
-            # 跳过 Orchestrator 的 system prompt
-            if msg.role == "system":
-                i += 1
-                continue
-
-            # 如果 assistant 消息包含 fork_subagent，跳过它及对应的 user observation
-            if msg.role == "assistant" and "fork_subagent" in msg.content:
-                i += 1
-                # 跳过对应的 observation（下一个 user 消息）
-                if i < len(messages) and messages[i].role == "user":
-                    i += 1
-                continue
-
-            filtered.append(msg)
-            i += 1
-
-        return filtered
+    def _build_clean_subagent_question(
+        self,
+        task: PublicTask,
+        fork_request: ForkRequest,
+        subagent_name: str,
+    ) -> str:
+        """Build a fresh, focused sub-task prompt with no orchestrator history."""
+        video_summary = getattr(task, "_video_summary", None)
+        video_section = (
+            f"\n\n## Video Summary\n{video_summary}"
+            if video_summary
+            else ""
+        )
+        return (
+            "You are working in a clean sub-agent context. Solve only the assigned sub-task; "
+            "do not infer progress from any prior orchestrator conversation.\n\n"
+            f"## Original Task ID\n{task.task_id}\n\n"
+            f"## Original Question\n{task.question}"
+            f"{video_section}\n\n"
+            f"## Assigned Sub-Task ({subagent_name})\n{fork_request.task_description}\n\n"
+            f"## Sub-Task Context\n{fork_request.task_context or 'No extra context provided.'}\n\n"
+            f"## Expected Output\n{fork_request.expected_output or 'Submit the final table for this sub-task using answer.'}\n\n"
+            "Return a complete result with the `answer` tool only when the sub-task is fully solved. "
+            "If extraction is incomplete, continue debugging rather than submitting a partial table."
+        )
 
     async def _create_subagent(self, task: PublicTask, fork_request: ForkRequest, subagent_name: str) -> ForkResult:
         """创建并运行单个 subagent（异步执行）"""
-        inherited_messages = self._build_messages(task)
-        inherited_messages = self._filter_messages_for_subagent(inherited_messages)
-
         # SubAgent 不应该能 fork 其他 subagent，创建不包含 fork_subagent 的工具注册表
         subagent_tools = create_default_tool_registry(include_fork_subagent=False)
 
@@ -253,25 +312,174 @@ Use the information above from the video to help answer the question.
             model=self.model,
             tools=subagent_tools,
             config=SubAgentConfig(max_steps=self.config.max_subagent_steps, name=subagent_name),
-            inherited_messages=inherited_messages,
+            inherited_messages=[],
         )
         self._subagents.append(subagent)
 
         # 使用 SimpleNamespace 创建轻量级任务对象
         from types import SimpleNamespace
-        sub_task_question = (
-            f"{fork_request.task_description}\n\n"
-            f"Context: {fork_request.task_context}\n\n"
-            f"Expected output: {fork_request.expected_output}"
-        )
         sub_task = SimpleNamespace(
             task_id=f"{task.task_id}_{subagent_name}",
-            question=sub_task_question,
+            question=self._build_clean_subagent_question(task, fork_request, subagent_name),
             context_dir=task.context_dir,
             difficulty=task.difficulty,
-            _video_summary=getattr(task, "_video_summary", None),  # Pass along video summary
+            _video_summary=getattr(task, "_video_summary", None),
         )
         return await subagent.run(sub_task)
+
+    def _action_repeat_key(self, actor: str, action: str, action_input: dict[str, Any]) -> str:
+        payload = json.dumps(action_input, ensure_ascii=False, sort_keys=True, default=str)
+        return f"{actor}:{action}:{payload}"
+
+    def _record_repeated_action(self, action: str, action_input: dict[str, Any]) -> None:
+        if action not in {"execute_python", "execute_sql", "execute_context_sql", "execute_sqlite_query"}:
+            return
+
+        key = self._action_repeat_key("orchestrator", action, action_input)
+        count = self._repeat_action_counts.get(key, 0) + 1
+        self._repeat_action_counts[key] = count
+        if count == 3:
+            hint = (
+                "\n\nCRITICAL LOOP GUARD: You have run the same "
+                f"`{action}` input 3 times. The next step MUST change strategy or submit `answer` "
+                "if the latest successful output already contains the needed result. Do not run "
+                "the same code/query again."
+            )
+            if action == "execute_python":
+                code_text = str(action_input.get("code", "")).lower()
+                if any(token in code_text for token in (".md", ".txt", "record", "paragraph", "记录", "档案", "条目")):
+                    hint += (
+                        "\nFor narrative document extraction with stable record markers, use "
+                        "`extract_document_record_groups` to group the source rows before filtering "
+                        "instead of retrying custom regex."
+                    )
+            self._pending_runtime_hints.append(hint)
+
+    def _has_recent_candidate_output(self, lookback: int = 6) -> bool:
+        for step in reversed(self._state.steps[-lookback:]):
+            if not step.ok or step.action not in {
+                "execute_python",
+                "execute_sql",
+                "execute_context_sql",
+                "execute_sqlite_query",
+                "read_doc",
+                "read_pdf",
+            }:
+                continue
+            content = step.observation.get("content") if isinstance(step.observation, dict) else None
+            if isinstance(content, dict):
+                rows = content.get("rows")
+                output = str(content.get("output", "")).strip()
+                preview = str(content.get("preview", "")).strip()
+                if (isinstance(rows, list) and rows) or output or preview:
+                    return True
+            elif content:
+                return True
+        return False
+
+    def _build_answer_validation_context(self, lookback: int = 20) -> dict[str, Any]:
+        recent_observations: list[dict[str, Any]] = []
+        for step in self._state.steps[-lookback:]:
+            if step.action in {"answer", "__error__", "fork_subagent"}:
+                continue
+            content = step.observation.get("content") if isinstance(step.observation, dict) else None
+            if content is None:
+                content = step.observation
+            recent_observations.append(
+                {
+                    "step_index": step.step_index,
+                    "action": step.action,
+                    "ok": step.ok,
+                    "thought": str(step.thought)[:2000],
+                    "content": str(content)[:4000],
+                }
+            )
+
+        return {
+            "recent_observations": recent_observations,
+        }
+
+    def _has_repeated_tool_attempt(self) -> bool:
+        return any(count >= 2 for count in self._repeat_action_counts.values())
+
+    def _queue_mandatory_audit_subagent(self, task: PublicTask, step_index: int) -> bool:
+        """Queue a bounded audit subagent only after the main agent appears stuck."""
+        if task.difficulty.lower() not in {"hard", "extreme"}:
+            return False
+        if self.config.max_subagents <= 0:
+            return False
+        if self._subagents or self._pending_subagent_requests:
+            return False
+
+        earliest_step = max(5, int(self.config.max_main_steps * 0.35))
+        if step_index < earliest_step:
+            return False
+
+        has_errors = bool(self._consecutive_errors)
+        has_repeats = self._has_repeated_tool_attempt()
+        has_candidate = self._has_recent_candidate_output()
+        remaining_steps = self.config.max_main_steps - step_index + 1
+        finalization_window = min(8, max(3, int(self.config.max_main_steps * 0.2)))
+        if has_candidate and remaining_steps <= finalization_window:
+            self._pending_runtime_hints.append(
+                "\n\nFINALIZATION OVER AUDIT: Recent successful tool output appears to contain "
+                "candidate result data, and only a few main steps remain. Do not start or wait for "
+                "another audit sub-agent. Use the verified candidate data, project only the requested "
+                "columns, and call `answer` now unless a concrete schema blocker remains."
+            )
+            return False
+        if has_candidate and not has_errors and not has_repeats:
+            return False
+
+        self._pending_subagent_requests.append(
+            ForkRequest(
+                task_description=(
+                    "Independently audit the original task because the main agent may be stuck. "
+                    "Verify the exact data source, field mapping, entity grain, and aggregation. "
+                    "Prefer sources explicitly named by knowledge.md, but also check canonical "
+                    "CSV/JSON/document alternatives when the exact SQLite table is missing."
+                ),
+                task_context=(
+                    "Keep this audit bounded: list the exact source/table/file, the required fields, "
+                    "the qualifying entity set, and the final grouping. If full extraction becomes "
+                    "fragile or requires repeated regex attempts, stop and return diagnostics only."
+                ),
+                expected_output=(
+                    "Either a fully verified final answer table, or concise diagnostics naming the "
+                    "correct source, rejected sources, filters, grouping grain, and missing evidence."
+                ),
+            )
+        )
+        self._record_step(
+            OrchestratorStepRecord(
+                step_index=step_index,
+                thought="[RUNTIME] Queue bounded audit SubAgent after stuck-signal trigger.",
+                action="fork_subagent",
+                action_input={
+                    "task_description": self._pending_subagent_requests[-1].task_description,
+                    "task_context": self._pending_subagent_requests[-1].task_context,
+                    "expected_output": self._pending_subagent_requests[-1].expected_output,
+                },
+                raw_response=(
+                    '```json\n{"thought": "Runtime queued a bounded audit subagent after stuck signals.", '
+                    '"action": "fork_subagent", "action_input": {}}\n```'
+                ),
+                observation={
+                    "ok": True,
+                    "tool": "fork_subagent",
+                    "status": "queued_by_runtime",
+                    "trigger": {
+                        "earliest_step": earliest_step,
+                        "has_errors": has_errors,
+                        "has_repeats": has_repeats,
+                        "has_recent_candidate_output": has_candidate,
+                    },
+                    "message": "Runtime queued one bounded audit subagent after stuck-signal trigger.",
+                },
+                ok=True,
+            )
+        )
+        return True
 
     async def _execute_pending_subagents_parallel(self, task: PublicTask) -> list[ForkResult]:
         """并行执行所有待处理的 subagent 请求（使用 asyncio）"""
@@ -338,16 +546,118 @@ Use the information above from the video to help answer the question.
 
         return processed_results
 
+    def _record_parallel_subagent_results(
+        self,
+        step_index: int,
+        parallel_results: list[ForkResult],
+    ) -> dict[str, Any]:
+        subagent_observation = {
+            "ok": all(r.success for r in parallel_results),
+            "tool": "parallel_subagents_completed",
+            "subagent_count": len(parallel_results),
+            "successful_count": sum(
+                1 for r in parallel_results if r.success and not r.is_partial
+            ),
+            "partial_count": sum(1 for r in parallel_results if getattr(r, 'is_partial', False)),
+            "results": [
+                {
+                    "subagent_name": r.subagent_name,
+                    "success": r.success,
+                    "is_partial": getattr(r, 'is_partial', False),
+                    "summary": getattr(r, "summary", None),
+                    "result": r.result if (r.success and not r.is_partial) else None,
+                    "result_details": {
+                        "is_answer_table": hasattr(r.result, 'columns') and hasattr(r.result, 'rows'),
+                        "column_count": len(r.result.columns) if (hasattr(r.result, 'columns')) else None,
+                        "row_count": len(r.result.rows) if (hasattr(r.result, 'rows')) else None
+                    } if r.success and not r.is_partial and r.result else None,
+                    "error": r.error,
+                }
+                for r in parallel_results
+            ],
+        }
+        self._record_step(
+            OrchestratorStepRecord(
+                step_index=step_index,
+                thought=f"[PARALLEL SUBAGENTS] Executed {len(parallel_results)} subagents in parallel",
+                action="parallel_subagents_completed",
+                action_input={},
+                raw_response=(
+                    '```json\n{"thought": "Parallel subagents completed execution.", '
+                    '"action": "parallel_subagents_completed", "action_input": {}}\n```'
+                ),
+                observation=subagent_observation,
+                ok=subagent_observation["ok"],
+            )
+        )
+
+        partial_count = subagent_observation.get("partial_count", 0)
+        if partial_count > 0:
+            partial_details = []
+            for r in parallel_results:
+                if getattr(r, 'is_partial', False):
+                    partial_details.append(
+                        f"{r.subagent_name}: {r.error or 'partial result'}"
+                    )
+            if partial_details:
+                re_plan_message = (
+                    f"\n\nSome SubAgents only partially completed:\n"
+                    + "\n".join(partial_details) +
+                    f"\n\nYou have {self.config.max_subagents - len(self._subagents)} subagent slot(s) remaining."
+                    f"\nTreat partial SubAgent summaries as diagnostics only, not final data."
+                    f"\nUse these diagnostics to choose a different strategy; do not repeat the same delegated work."
+                )
+                self._pending_runtime_hints.append(re_plan_message)
+        elif not subagent_observation["ok"]:
+            failure_details = []
+            failure_types = set()
+            for r in parallel_results:
+                if not r.success and r.error:
+                    failure_details.append(f"{r.subagent_name}: {r.error}")
+                    error_lower = r.error.lower()
+                    if "missing context asset" in error_lower:
+                        failure_types.add("missing_file")
+                    elif "unknown tool" in error_lower:
+                        failure_types.add("unknown_tool")
+                    elif "timeout" in error_lower or "timed out" in error_lower:
+                        failure_types.add("timeout")
+                    elif "no such table" in error_lower or "sqlite" in error_lower:
+                        failure_types.add("sql_error")
+                    else:
+                        failure_types.add("other")
+            if failure_details:
+                suggestions = []
+                if "missing_file" in failure_types:
+                    suggestions.append(
+                        "- The file path used by subagent does not exist. Use `execute_python` to list actual files, or query SQLite/JSON/CSV alternatives."
+                    )
+                if "unknown_tool" in failure_types:
+                    suggestions.append("- Subagent tried an invalid tool. Use available tools only.")
+                if "sql_error" in failure_types:
+                    suggestions.append("- Inspect SQLite schema first, then query with correct table/column names.")
+                if "timeout" in failure_types:
+                    suggestions.append("- The sub-task was too complex. Break it into smaller queries.")
+                if not suggestions:
+                    suggestions.append("- Use direct tools or a smaller SubAgent task instead of repeating the same delegation.")
+                failure_message = (
+                    f"\n\nSubAgent failures detected:\n"
+                    + "\n".join(failure_details) +
+                    f"\n\nSuggested alternatives:\n"
+                    + "\n".join(suggestions)
+                )
+                self._pending_runtime_hints.append(failure_message)
+
+        return subagent_observation
+
     async def run(self, task: PublicTask) -> OrchestratorRunResult:
         self._state = OrchestratorRuntimeState()
         self._subagents = []
+        self._current_task_id = task.task_id
         self._consecutive_errors = []
         self._pending_subagent_requests = []
-
-        # Track if fork_subagent has been used (for hard/extreme tasks)
-        is_hard_or_extreme = task.difficulty.lower() in ("hard", "extreme")
-        fork_subagent_used = False
-        fork_reminder_count = 0  # 限制 fork_subagent 强制提醒次数，避免反复提醒浪费步骤
+        self._subagent_results = {}
+        self._repeat_action_counts = {}
+        self._pending_runtime_hints = []
 
         # 先获取视频摘要
         video_summary = None
@@ -387,14 +697,46 @@ Use the information above from the video to help answer the question.
                 observation=video_observation,
                 ok=True,
             )
-            self._state.steps.append(video_step_record)
+            self._record_step(video_step_record)
             current_step_index += 1
 
         # 从 current_step_index 开始后续步骤
         for step_index in range(current_step_index, self.config.max_main_steps + 1):
+            if self._pending_subagent_requests:
+                logger.info(
+                    "Executing %d pending subagents before the main agent continues",
+                    len(self._pending_subagent_requests),
+                )
+                parallel_results = await self._execute_pending_subagents_parallel(enhanced_task)
+                self._record_parallel_subagent_results(step_index, parallel_results)
+                continue
+
+            if self._queue_mandatory_audit_subagent(enhanced_task, step_index):
+                continue
+
             # Add urgency reminder when approaching max steps (last 8 steps)
             remaining_steps = self.config.max_main_steps - step_index + 1
             if remaining_steps <= 8:
+                candidate_hint = ""
+                has_candidate_output = self._has_recent_candidate_output()
+                has_repeated_attempts = self._has_repeated_tool_attempt()
+                if has_candidate_output or has_repeated_attempts:
+                    candidate_hint = (
+                        "\n\nFINALIZATION GUARD: You are in the last 8 steps and recent history "
+                        "shows candidate data or repeated tool attempts. Do not run another broad "
+                        "search, do not repeat fragile extraction code, and do not wait for more "
+                        "perfect evidence. Use the best verified candidate table, project only the "
+                        "requested columns, preserve empty cells as empty strings, and call `answer` "
+                        "now unless a concrete schema blocker remains."
+                    )
+                if remaining_steps <= 3 and has_candidate_output:
+                    candidate_hint = (
+                        "\n\nFINALIZATION GUARD: Recent successful tool output appears to contain "
+                        "candidate data. You are in the last 3 steps. Unless a column contract is "
+                        "still impossible to satisfy, call `answer` now with the best verified table. "
+                        "Do not run another broad search or repeat previous code. The next action "
+                        "should be `answer` unless no columns or rows can be formed at all."
+                    )
                 urgency_message = (
                     f"\n\n URGENT: You have only {remaining_steps} step(s) remaining out of {self.config.max_main_steps} total steps. "
                     f"You MUST submit your final answer using the 'answer' tool in the next step(s). "
@@ -402,11 +744,13 @@ Use the information above from the video to help answer the question.
                     f"## FINAL CHECK - Original Question:\n{task.question}\n\n"
                     f"Before calling 'answer', VERIFY:\n"
                     f"1. Columns match EXACTLY what the question asks for — no extra columns, no missing columns\n"
-                    f"2. Units are correct: if the source data uses 亿元 (100M CNY) but the expected answer unit is 元, "
-                    f"convert by multiplying values by 10^8 (100,000,000)\n"
+                    f"2. Units are correct: follow knowledge.md/database unit conventions. If the schema says "
+                    f"monetary fields are 百万元 and a document source says 亿元, multiply by 100; "
+                    f"do not convert to 元 unless the question explicitly asks for 元.\n"
                     f"3. NO extra identifier/id/code columns beyond what the question explicitly requests\n"
                     f"4. Numeric values use full precision (no rounding unless the question specifies)\n"
                     f"5. Column names use the exact terminology from the question or source schema"
+                    f"{candidate_hint}"
                 )
                 messages = self._build_messages(enhanced_task)
                 messages.append(ModelMessage(role="user", content=urgency_message))
@@ -432,7 +776,7 @@ Use the information above from the video to help answer the question.
                     observation=error_observation,
                     ok=False,
                 )
-                self._state.steps.append(step_record)
+                self._record_step(step_record)
                 # 如果是最后一步，返回失败结果
                 if step_index >= self.config.max_main_steps:
                     return OrchestratorRunResult(
@@ -450,7 +794,6 @@ Use the information above from the video to help answer the question.
 
                 # Handle fork_subagent action internally (not through tool registry)
                 if model_step.action == "fork_subagent":
-                    fork_subagent_used = True
                     task_desc = model_step.action_input.get("task_description", "")
                     task_ctx = model_step.action_input.get("task_context", "")
                     expected_out = model_step.action_input.get("expected_output", "")
@@ -475,15 +818,16 @@ Use the information above from the video to help answer the question.
                             observation=observation,
                             ok=False,
                         )
-                        self._state.steps.append(step_record)
+                        self._record_step(step_record)
 
-                        # 向 LLM 发送明确的提示
+                        # 将失败提示作为 runtime hint 传递，在下一次 model.complete 时被 _build_messages 正确注入
                         failure_message = (
-                            f"\n\n⚠️ SubAgent limit reached: You have used all {self.config.max_subagents} subagents. "
-                            f"You CANNOT fork more subagents. Please use other tools (execute_python, execute_sql, etc.) "
-                            f"to complete the task or submit your answer with current information."
+                            f"⚠️ SubAgent limit reached: You have used all {self.config.max_subagents} subagents. "
+                            f"You CANNOT fork more subagents. Please use other tools (execute_python, execute_sql, "
+                            f"read_doc, save_pdf_to_markdown, etc.) to complete the task or submit your answer with "
+                            f"current information."
                         )
-                        messages.append(ModelMessage(role="user", content=failure_message))
+                        self._pending_runtime_hints.append(failure_message)
                         continue
 
                     # 收集 subagent 请求，稍后批量并行执行
@@ -512,7 +856,7 @@ Use the information above from the video to help answer the question.
                         observation=observation,
                         ok=True,
                     )
-                    self._state.steps.append(step_record)
+                    self._record_step(step_record)
                     continue
                 
                 # Handle query_video action internally
@@ -556,178 +900,21 @@ Use the information above from the video to help answer the question.
                         observation=observation,
                         ok=observation.get("ok", False),
                     )
-                    self._state.steps.append(step_record)
-                    
-                    # Add observation to messages
-                    obs_str = str(observation)
-                    messages.append(ModelMessage(role="user", content=f"Observation: {obs_str}"))
+                    self._record_step(step_record)
                     continue
-
-                # Runtime enforcement: hard/extreme tasks MUST use fork_subagent (最多提醒1次)
-                if is_hard_or_extreme and not fork_subagent_used and fork_reminder_count < 1 and step_index >= 3:
-                    fork_reminder_count += 1
-                    logger.warning(f"Hard/extreme task not using fork_subagent at step {step_index}. Injecting mandatory reminder.")
-
-                    forced_reminder = (
-                        "\n\n⚠️ CRITICAL REMINDER: This is a HARD/EXTREME difficulty task. "
-                        "You MUST use fork_subagent to delegate sub-tasks. "
-                        "You have NOT used any subagent yet. "
-                        "Please fork at least one subagent NOW to proceed with parallel processing. "
-                        "Do NOT attempt to solve this entirely by yourself."
-                    )
-                    messages.append(ModelMessage(role="user", content=forced_reminder))
-
-                    # Re-generate response with the reminder
-                    raw_response = await self.model.complete(messages, task.context_dir)
-                    try:
-                        model_step = parse_model_step(raw_response)
-                        if model_step.action == "fork_subagent":
-                            fork_subagent_used = True
-                            task_desc = model_step.action_input.get("task_description", "")
-                            task_ctx = model_step.action_input.get("task_context", "")
-                            expected_out = model_step.action_input.get("expected_output", "")
-
-                            fork_request = ForkRequest(
-                                task_description=task_desc,
-                                task_context=task_ctx,
-                                expected_output=expected_out
-                            )
-                            self._pending_subagent_requests.append(fork_request)
-                            logger.info(f"Queued subagent request after reminder: {task_desc[:50]}...")
-
-                            observation = {
-                                "ok": True,
-                                "tool": "fork_subagent",
-                                "status": "queued",
-                                "message": f"Subagent request queued. Total pending: {len(self._pending_subagent_requests)}",
-                            }
-
-                            step_record = OrchestratorStepRecord(
-                                step_index=step_index,
-                                thought=model_step.thought,
-                                action=model_step.action,
-                                action_input=model_step.action_input,
-                                raw_response=raw_response,
-                                observation=observation,
-                                ok=True,
-                            )
-                            self._state.steps.append(step_record)
-                            continue
-                    except Exception as e:
-                        logger.error(f"Failed to parse model response after reminder: {e}")
 
                 # 如果有待执行的 subagent 请求，先并行执行它们
                 if self._pending_subagent_requests and model_step.action != "fork_subagent":
                     logger.info(f"Executing {len(self._pending_subagent_requests)} pending subagents before {model_step.action}")
-                    parallel_results = await self._execute_pending_subagents_parallel(task)
-
-                    # 添加 subagent 执行结果到观察
-                    subagent_observation = {
-                        "ok": all(r.success for r in parallel_results),
-                        "tool": "parallel_subagents_completed",
-                        "subagent_count": len(parallel_results),
-                        "successful_count": sum(1 for r in parallel_results if r.success),
-                        "partial_count": sum(1 for r in parallel_results if getattr(r, 'is_partial', False)),
-                        "results": [
-                            {
-                                "subagent_name": r.subagent_name,
-                                "success": r.success,
-                                "result": r.result,
-                                "is_partial": getattr(r, 'is_partial', False),
-                                # 如果 result 是 AnswerTable，显示更多详细信息
-                                "result_details": {
-                                    "is_answer_table": hasattr(r.result, 'columns') and hasattr(r.result, 'rows'),
-                                    "column_count": len(r.result.columns) if (hasattr(r.result, 'columns')) else None,
-                                    "row_count": len(r.result.rows) if (hasattr(r.result, 'rows')) else None
-                                } if hasattr(r, 'result') and r.result else None,
-                                "error": r.error,
-                            }
-                            for r in parallel_results
-                        ],
-                    }
-                    self._state.steps.append(
-                        OrchestratorStepRecord(
-                            step_index=step_index,
-                            thought=f"[PARALLEL SUBAGENTS] Executed {len(parallel_results)} subagents in parallel",
-                            action="parallel_subagents_completed",
-                            action_input={},
-                            raw_response=f'```json\n{{"thought": "Parallel subagents completed execution.", "action": "parallel_subagents_completed", "action_input": {{}}}}\n```',
-                            observation=subagent_observation,
-                            ok=subagent_observation["ok"],
-                        )
-                    )
-
-                    # 如果 subagent 执行失败或只有部分完成，给出明确提示，让主 agent 可以重新规划
-                    partial_count = subagent_observation.get("partial_count", 0)
-                    if partial_count > 0:
-                        partial_details = []
-                        for r in parallel_results:
-                            if getattr(r, 'is_partial', False):
-                                partial_details.append(f"{r.subagent_name}: reached max steps — partial summary available in result")
-                        if partial_details:
-                            re_plan_message = (
-                                f"\n\n⚠️ Some SubAgents ran out of steps and only partially completed:\n"
-                                + "\n".join(partial_details) +
-                                f"\n\nYou have {self.config.max_subagents - len(self._subagents)} subagent slot(s) remaining."
-                                f"\nYou can re-fork these sub-tasks with smaller scope, or use other tools to complete what's missing."
-                                f"\nReview the partial results above and re-plan as needed."
-                            )
-                            messages.append(ModelMessage(role="user", content=re_plan_message))
-                    elif not subagent_observation["ok"]:
-                        failure_details = []
-                        failure_types = set()  # 收集失败类型
-                        for r in parallel_results:
-                            if not r.success and r.error:
-                                failure_details.append(f"{r.subagent_name}: {r.error}")
-                                # 分类失败类型
-                                error_lower = r.error.lower()
-                                if "missing context asset" in error_lower:
-                                    failure_types.add("missing_file")
-                                elif "unknown tool" in error_lower:
-                                    failure_types.add("unknown_tool")
-                                elif "timeout" in error_lower or "timed out" in error_lower:
-                                    failure_types.add("timeout")
-                                elif "no such table" in error_lower or "sqlite" in error_lower:
-                                    failure_types.add("sql_error")
-                                else:
-                                    failure_types.add("other")
-                        if failure_details:
-                            # 根据失败类型生成具体建议
-                            suggestions = []
-                            if "missing_file" in failure_types:
-                                suggestions.append(
-                                    "- The file path used by subagent does not exist. Try using `execute_python` to list actual files, "
-                                    "or query the SQLite database instead (rows from CSV may have been loaded into SQLite tables)."
-                                )
-                            if "unknown_tool" in failure_types:
-                                suggestions.append(
-                                    "- Subagent tried an invalid tool. Check the tool name and use available tools only."
-                                )
-                            if "sql_error" in failure_types:
-                                suggestions.append(
-                                    "- Check available SQLite tables with `inspect_sqlite_schema` first, then query with correct table/column names."
-                                )
-                            if "timeout" in failure_types:
-                                suggestions.append(
-                                    "- The sub-task was too complex for a subagent. Try breaking it into simpler queries yourself."
-                                )
-                            if not suggestions:
-                                suggestions.append(
-                                    "- Try using `execute_python` or `inspect_sqlite_schema` + `execute_sql` directly instead of subagents."
-                                )
-                            failure_message = (
-                                f"\n\n⚠️ SubAgent failures detected:\n"
-                                + "\n".join(failure_details) +
-                                f"\n\nSuggested alternative approaches:\n"
-                                + "\n".join(suggestions) +
-                                f"\n\nYou have used {len(self._subagents)}/{self.config.max_subagents} subagents. "
-                                f"Please use other tools to complete the task or submit your answer with current information."
-                            )
-                            messages.append(ModelMessage(role="user", content=failure_message))
+                    parallel_results = await self._execute_pending_subagents_parallel(enhanced_task)
+                    self._record_parallel_subagent_results(step_index, parallel_results)
 
                     # 关键修复：如果模型试图在 subagent 结果返回前提交 answer，拦截此操作
-                    # 让模型看到 subagent 结果后再决定是否提交
-                    if model_step.action == "answer":
+                    # 仅当有完整成功的 subagent 结果时才拦截；partial 不应阻止主 agent 提交。
+                    has_authoritative_subagent_result = any(
+                        r.success and not r.is_partial and r.result for r in parallel_results
+                    )
+                    if model_step.action == "answer" and has_authoritative_subagent_result:
                         logger.info("Intercepted premature answer while pending subagents just completed. Providing subagent results instead.")
                         intercepted_observation = {
                             "ok": True,
@@ -736,8 +923,8 @@ Use the information above from the video to help answer the question.
                                        "Review the subagent results above and submit your final answer.",
                             "subagent_summary": {
                                 "total": len(parallel_results),
-                                "successful": sum(1 for r in parallel_results if r.success),
-                                "failed": sum(1 for r in parallel_results if not r.success),
+                                "successful": sum(1 for r in parallel_results if r.success and not r.is_partial),
+                                "failed_or_partial": sum(1 for r in parallel_results if not r.success or r.is_partial),
                             }
                         }
                         step_record = OrchestratorStepRecord(
@@ -749,10 +936,15 @@ Use the information above from the video to help answer the question.
                             observation=intercepted_observation,
                             ok=True,
                         )
-                        self._state.steps.append(step_record)
+                        self._record_step(step_record)
                         continue
 
-                tool_result = self.tools.execute(task, model_step.action, model_step.action_input)
+                tool_action_input = dict(model_step.action_input)
+                if model_step.action == "answer":
+                    tool_action_input[ANSWER_VALIDATION_CONTEXT_KEY] = self._build_answer_validation_context()
+
+                self._record_repeated_action(model_step.action, model_step.action_input)
+                tool_result = self.tools.execute(task, model_step.action, tool_action_input)
                 observation = {
                     "ok": tool_result.ok,
                     "tool": model_step.action,
@@ -768,14 +960,49 @@ Use the information above from the video to help answer the question.
                     observation=observation,
                     ok=tool_result.ok,
                 )
-                self._state.steps.append(step_record)
+                if tool_result.is_terminal:
+                    self._state.answer = tool_result.answer
+                self._record_step(step_record)
 
                 # 工具执行成功（非 __error__），重置连续错误计数器
                 if tool_result.ok:
                     self._consecutive_errors.clear()
+                elif (
+                    model_step.action == "answer"
+                    and isinstance(tool_result.content, dict)
+                    and tool_result.content.get("status") == "blocked"
+                ):
+                    reason = str(tool_result.content.get("reason", ""))
+                    if reason == "answer_columns_do_not_match_expected_metric_contract":
+                        self._pending_runtime_hints.append(
+                            "\n\nFINAL ANSWER COLUMN CONTRACT GUARD: The last `answer` call was blocked "
+                            "because its columns do not match the metric columns required by the question. "
+                            "Return the exact source-grain wide table with the expected columns; do not "
+                            "submit a long `Industry, Value` table, do not add context columns, and do not aggregate."
+                        )
+                    else:
+                        self._pending_runtime_hints.append(
+                            "\n\nFINAL ANSWER COMPLETENESS GUARD: The last `answer` call was blocked "
+                            "because recent source evidence indicates more rows than the submitted table. "
+                            "Continue extraction from the exact source, preserve empty cells as empty strings, "
+                            "and submit only when the row count matches the source/keyword count."
+                        )
+                elif (
+                    model_step.action == "execute_python"
+                    and isinstance(tool_result.content, dict)
+                    and tool_result.content.get("syntax_error")
+                ):
+                    syntax_error = tool_result.content.get("syntax_error", {})
+                    line = syntax_error.get("lineno", "?") if isinstance(syntax_error, dict) else "?"
+                    offset = syntax_error.get("offset", "?") if isinstance(syntax_error, dict) else "?"
+                    self._pending_runtime_hints.append(
+                        "\n\nPYTHON SYNTAX GUARD: The last `execute_python` call did not run because "
+                        f"the code has a SyntaxError at line {line}, column {offset}. Fix that exact "
+                        "line before retrying. Do not resend the same code, and do not include markdown "
+                        "fences or JSON wrappers inside `action_input.code`."
+                    )
 
                 if tool_result.is_terminal:
-                    self._state.answer = tool_result.answer
                     break
 
             except Exception as exc:
@@ -815,7 +1042,7 @@ Use the information above from the video to help answer the question.
                     observation=observation,
                     ok=False,
                 )
-                self._state.steps.append(step_record)
+                self._record_step(step_record)
 
                 # 判断是否要注入策略切换信号
                 if same_error_count >= 2:
@@ -830,7 +1057,7 @@ Use the information above from the video to help answer the question.
                         f"- Check `knowledge.md` for table definitions\n"
                         f"- If you have enough data, submit your answer now with the information you have"
                     )
-                    messages.append(ModelMessage(role="user", content=force_switch_hint))
+                    self._pending_runtime_hints.append(force_switch_hint)
 
                 # 连续 4+ 次不同错误 → 可能是系统性问题，建议提交
                 if consecutive_total >= 4 and same_error_count < 2:
@@ -843,31 +1070,16 @@ Use the information above from the video to help answer the question.
                         # 严重：自动结束，避免 infinite loop
                         self._state.failure_reason = f"Too many consecutive errors ({consecutive_total}). Last error: {exc}"
                         break
-                    messages.append(ModelMessage(role="user", content=give_up_hint))
-
-        all_steps: list[OrchestratorStepRecord] = list(self._state.steps)
-        for subagent in self._subagents:
-            for step in subagent.state.steps:
-                all_steps.append(
-                    OrchestratorStepRecord(
-                        step_index=step.step_index,
-                        thought=step.thought,
-                        action=step.action,
-                        action_input=step.action_input,
-                        raw_response=step.raw_response,
-                        observation=step.observation,
-                        ok=step.ok,
-                        subagent_name=subagent.name,
-                    )
-                )
+                    self._pending_runtime_hints.append(give_up_hint)
 
         if self._state.answer is None and self._state.failure_reason is None:
             self._state.failure_reason = "Orchestrator did not submit an answer within max_steps."
+            self._write_trace_snapshot()
 
         return OrchestratorRunResult(
             task_id=task.task_id,
             answer=self._state.answer,
-            steps=all_steps,
+            steps=self._combined_steps(),
             failure_reason=self._state.failure_reason,
             subagent_count=len(self._subagents),
         )

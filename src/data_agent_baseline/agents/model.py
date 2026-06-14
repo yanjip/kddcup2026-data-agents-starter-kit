@@ -10,6 +10,9 @@ from openai import APIError, APITimeoutError, AsyncOpenAI, BadRequestError, Rate
 
 logger = logging.getLogger(__name__)
 
+MODEL_REQUEST_TIMEOUT_SECONDS = 120.0
+VIDEO_REQUEST_TIMEOUT_SECONDS = 240.0
+
 
 @dataclass(frozen=True, slots=True)
 class ModelMessage:
@@ -163,10 +166,14 @@ class OpenAIModelAdapter:
         *,
         temperature: float,
         max_retries: int,
+        timeout_seconds: float = MODEL_REQUEST_TIMEOUT_SECONDS,
     ) -> str:
         for attempt in range(1, max_retries + 1):
             try:
-                return await self._create_chat_completion(messages, temperature)
+                return await asyncio.wait_for(
+                    self._create_chat_completion(messages, temperature),
+                    timeout=timeout_seconds,
+                )
             except BadRequestError as exc:
                 logger.error("%s failed with permanent BadRequest: %s", request_name, exc)
                 raise RuntimeError(f"{request_name} failed (400 BadRequest): {exc}") from exc
@@ -228,6 +235,7 @@ class OpenAIModelAdapter:
                 self._video_messages(video_b64, summary_prompt),
                 temperature=0.0,
                 max_retries=5,
+                timeout_seconds=VIDEO_REQUEST_TIMEOUT_SECONDS,
             )
             logger.info("Video summary generated, length: %d chars", len(summary))
             return summary
@@ -250,6 +258,7 @@ class OpenAIModelAdapter:
                 self._video_messages(video_b64, question),
                 temperature=0.0,
                 max_retries=5,
+                timeout_seconds=VIDEO_REQUEST_TIMEOUT_SECONDS,
             )
             logger.info("Video query result, length: %d chars", len(result))
             return result

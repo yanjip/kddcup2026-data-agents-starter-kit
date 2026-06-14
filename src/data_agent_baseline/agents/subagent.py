@@ -50,6 +50,7 @@ class ForkResult:
     steps: list[StepRecord]
     error: str | None = None
     is_partial: bool = False
+    summary: str | None = None
 
 
 @dataclass(slots=True)
@@ -62,6 +63,37 @@ class SubAgent:
     sub_task: PublicTask | None = None
     state: AgentRuntimeState = field(default_factory=AgentRuntimeState)
     _schema_knowledge: SchemaKnowledge | None = field(default=None, repr=False)
+
+    def _build_partial_summary(self, status: str, error: str | None = None) -> str:
+        action_log: list[str] = []
+        for step in self.state.steps:
+            if step.action == "__error__":
+                continue
+            content = step.observation.get("content", "") if isinstance(step.observation, dict) else ""
+            preview = str(content).replace("\n", " ")[:240]
+            action_log.append(f"Step {step.step_index}: {step.action} ok={step.ok} -> {preview}")
+
+        parts = [
+            f"status={status}",
+            f"steps_used={len(self.state.steps)}",
+        ]
+        if error:
+            parts.append(f"error={error}")
+        if self.state.failure_reason:
+            parts.append(f"failure_reason={self.state.failure_reason}")
+        if action_log:
+            parts.append("actions_taken:\n" + "\n".join(action_log[-8:]))
+        return "\n".join(parts)
+
+    def _recent_python_failure_count(self, lookback: int = 5) -> int:
+        count = 0
+        for step in reversed(self.state.steps[-lookback:]):
+            if step.action != "execute_python":
+                continue
+            if step.ok:
+                continue
+            count += 1
+        return count
 
     def _auto_load_schema_knowledge(self, task: PublicTask) -> SchemaKnowledge | None:
         """自动从 knowledge.md 加载 Schema 知识。
@@ -303,8 +335,9 @@ Use the information above from the video to help answer the question.
                     f"## FINAL CHECK - Original Question:\n{task.question}\n\n"
                     f"Before calling 'answer', VERIFY:\n"
                     f"1. Columns match EXACTLY what the question asks for — no extra columns, no missing columns\n"
-                    f"2. Units are correct: if the source data uses 亿元 (100M CNY) but the expected answer unit is 元, "
-                    f"convert by multiplying values by 10^8 (100,000,000)\n"
+                    f"2. Units are correct: follow knowledge.md/database unit conventions. If the schema says "
+                    f"monetary fields are 百万元 and a document source says 亿元, multiply by 100; "
+                    f"do not convert to 元 unless the question explicitly asks for 元.\n"
                     f"3. NO extra identifier/id/code columns beyond what the question explicitly requests\n"
                     f"4. Numeric values use full precision (no rounding unless the question specifies)\n"
                     f"5. Column names use the exact terminology from the question or source schema"
@@ -385,6 +418,20 @@ Use the information above from the video to help answer the question.
                 self.state.steps.append(step_record)
                 if not tool_result.ok:
                     self.state.failure_reason = tool_result.content.get("error", "Tool execution failed")
+                    if model_step.action == "execute_python" and self._recent_python_failure_count() >= 3:
+                        summary = self._build_partial_summary(
+                            "PARTIAL - repeated execute_python failures",
+                            self.state.failure_reason,
+                        )
+                        return ForkResult(
+                            subagent_name=self.name,
+                            success=False,
+                            result=None,
+                            steps=list(self.state.steps),
+                            error=self.state.failure_reason,
+                            is_partial=True,
+                            summary=summary,
+                        )
 
                 if tool_result.is_terminal:
                     self.state.answer = tool_result.answer
@@ -395,77 +442,38 @@ Use the information above from the video to help answer the question.
                         steps=list(self.state.steps),
                     )
             except Exception as exc:
-                # parse_model_step 失败时，尝试抢救已经成功执行的步骤结果
-                salvaged_rows: list[list[str]] = [
-                    ["status", "ERROR - Failed to parse model response"],
-                    ["error", str(exc)],
-                    ["steps_used", str(len(self.state.steps))],
-                ]
-                # 取最后一个成功的 execute_python 步骤输出作为抢救结果
-                for step in reversed(self.state.steps):
-                    if step.action == "__error__":
-                        continue
-                    if step.action == "execute_python" and step.ok:
-                        obs = step.observation
-                        if isinstance(obs, dict) and isinstance(obs.get("content"), dict):
-                            output = obs["content"].get("output", "")
-                            if output.strip():
-                                salvaged_rows.append(["last_successful_step", f"Step {step.step_index}: {step.action}"])
-                                salvaged_rows.append(["salvaged_output", output[:5000]])
-                                break
-                # 汇总执行过的关键操作
-                action_log: list[str] = []
-                for step in self.state.steps:
-                    if step.action == "__error__":
-                        continue
-                    content = step.observation.get("content", "") if isinstance(step.observation, dict) else ""
-                    preview = str(content)[:120]
-                    action_log.append(f"Step {step.step_index}: {step.action} -> {preview}")
-                salvaged_rows.append(["actions_taken", "\n".join(action_log) if action_log else "No actions completed"])
-
-                partial_answer = AnswerTable(columns=["key", "value"], rows=salvaged_rows)  # type: ignore[arg-type]
+                self.state.failure_reason = f"SubAgent failed to parse or execute a model step: {exc}"
+                error_record = StepRecord(
+                    step_index=step_index,
+                    thought="",
+                    action="__error__",
+                    action_input={},
+                    raw_response=raw_response,
+                    observation={"ok": False, "error": str(exc)},
+                    ok=False,
+                )
+                self.state.steps.append(error_record)
+                summary = self._build_partial_summary("PARTIAL - parse/tool failure", str(exc))
                 return ForkResult(
                     subagent_name=self.name,
-                    success=True,
-                    result=partial_answer,
+                    success=False,
+                    result=None,
                     steps=list(self.state.steps),
                     error=str(exc),
                     is_partial=True,
+                    summary=summary,
                 )
 
-        # 超过 max_steps 未完成 — 整理当前进度，以部分结果返回（而非报错）
+        # 超过 max_steps 未完成。Partial 是诊断信号，不可伪装成答案表。
         self.state.failure_reason = f"SubAgent did not complete within max_steps ({self.config.max_steps})."
-
-        # 从已执行的步骤中提炼进度摘要
-        summary_rows: list[list[str]] = [
-            ["status", "PARTIAL - Not fully completed"],
-            ["max_steps", str(self.config.max_steps)],
-            ["steps_used", str(len(self.state.steps))],
-            ["failure_reason", self.state.failure_reason],
-        ]
-
-        # 汇总执行过的关键操作
-        action_log: list[str] = []
-        for step in self.state.steps:
-            if step.action == "__error__":
-                continue
-            content = step.observation.get("content", "") if isinstance(step.observation, dict) else ""
-            preview = str(content)[:120]
-            action_log.append(f"Step {step.step_index}: {step.action} -> {preview}")
-
-        summary_rows.append(["actions_taken", "\n".join(action_log) if action_log else "No actions completed"])
-
-        # 如果有失败原因，也记录下来
-        if self.state.failure_reason:
-            summary_rows.append(["last_failure", self.state.failure_reason])
-
-        partial_answer = AnswerTable(columns=["key", "value"], rows=summary_rows)  # type: ignore[arg-type]
+        summary = self._build_partial_summary("PARTIAL - max steps reached", self.state.failure_reason)
 
         return ForkResult(
             subagent_name=self.name,
-            success=True,
-            result=partial_answer,
+            success=False,
+            result=None,
             steps=list(self.state.steps),
-            error=None,
+            error=self.state.failure_reason,
             is_partial=True,
+            summary=summary,
         )

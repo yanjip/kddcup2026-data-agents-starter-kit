@@ -27,6 +27,8 @@ demo_samples/
 data/
 docs/
 tests/
+!tests/
+!tests/*.py
 evaluation/
 artifacts/*
 !artifacts/.gitkeep
