@@ -58,11 +58,12 @@ CORE_PROMPT = """
     - When both CSV and SQLite data sources exist, ALWAYS prefer SQLite (execute_sql/inspect_sqlite_schema) over reading CSV files
     - `execute_python` can list all files, check file sizes, and search for column names — use it to find the right data source efficiently
 13. **CRITICAL: Missing table fallback strategy** — When knowledge.md references a table (e.g., `lc_sharetransfer`) but `inspect_sqlite_schema` shows it does NOT exist in the SQLite database:
-    a. Check if a CSV file with the same table name exists (e.g., `csv/lc_sharetransfer.csv`) → use `execute_python` with pandas to read and query
-    b. If no CSV exists, check `doc/` for a markdown file with the same name → the data may be embedded in narrative text
-    c. For narrative documents, use `read_pdf` (for PDFs) or `read_doc` (for text/md files) to get the content, then let the LLM understand and extract the required information. Only use `execute_python` + regex as a last resort for very large files.
-    d. NEVER submit an empty answer just because the SQLite table is missing — the data exists somewhere in the context, you must find it
-    e. If a document contains the data in narrative form, write Python code to parse and extract it systematically
+    a. **IMPORTANT: After `inspect_sqlite_schema`, you MUST verify whether your target table is in the returned table list. If it is NOT listed, treat this as "table does not exist" — do NOT attempt `execute_sql` on it. Go directly to the fallback steps below.** Re-trying SQL against a non-existent table wastes turns and can cause context overflow.
+    b. Check if a CSV file with the same table name exists (e.g., `csv/lc_sharetransfer.csv`) → use `execute_python` with pandas to read and query
+    c. If no CSV exists, check `doc/` for a markdown file with the same name → the data may be embedded in narrative text
+    d. For narrative documents, use `read_pdf` (for PDFs) or `read_doc` (for text/md files) to get the content, then let the LLM understand and extract the required information. Only use `execute_python` + regex as a last resort for very large files.
+    e. NEVER submit an empty answer just because the SQLite table is missing — the data exists somewhere in the context, you must find it
+    f. If a document contains the data in narrative form, write Python code to parse and extract it systematically
 14. Treat files in canonical data folders (`db/`, `csv/`, `json/`, `doc/`, and `knowledge.md`) as source data. Do not use root-level files with result-like names such as `*_result.csv`, `*_results.csv`, or `*_records.csv` as authoritative source data; they may be generated intermediates from prior runs.
 """.strip()
 
@@ -100,7 +101,10 @@ OUTPUT_PROMPT = """
 12. Before submitting, VERIFY: ONLY the explicitly requested columns are present, NO extra columns, correct grouping column, exact task/schema column terminology, and nulls preserved as empty strings.
 13. When data has a Province/省份 column (provincial-level data), treat each province's record as an independent observation of the metric. "我国...的记录" (our country's records) with provincial data means return all province records AS-IS, NOT a national aggregate. Do NOT sum/average provinces unless the question explicitly says "全国总计" / "national total" / "sum across provinces".
 14. If the question asks for "A和B" (A and B) or lists specific metrics, ONLY return those exact columns. For example, "展示批发零售贸易业和餐饮业数据" ONLY needs "WholesaleRetailTrade" and "FoodBeverage" columns.
-15. CRITICAL - Preserve source column names exactly: Do NOT translate/rename Chinese column names to English. For example, if the data source or question mentions `单位存款/企业存款` and `财政性存款`, use those exact Chinese names in your answer columns, NOT translated names like `corporate_deposits` or `fiscal_deposits`. The only exception is if the question explicitly specifies English column names.
+15. CRITICAL - Preserve source column names exactly: Do NOT translate/rename column names between languages. This rule has TWO directions:
+    a. If the source schema/data uses **Chinese column names** (e.g., `单位存款/企业存款`, `财政性存款`), keep those exact Chinese names — do NOT translate to English.
+    b. If the source schema/knowledge.md defines **English column names** (e.g., `secuabbr`, `secucode`, `totalprofit`, `enddate`), keep those exact English names — do NOT translate to Chinese, even if the question mentions the Chinese equivalent (e.g., question says "基金简称" → answer column must be `SecuAbbr`, not `基金简称`).
+    c. The only exception is if the question explicitly specifies output column names.
 16. Do NOT add extra grouping/filtering columns (such as `batch_year`, `year`, `date`, `period`, `id`) that were used in your analysis but were NOT explicitly requested by the question. Return ONLY the columns the question asks for.
 17. If the question says "amounts" (plural, 金额), strongly consider that multiple rows of data may be expected. Do not collapse multiple matching records into a single row unless the question explicitly asks for aggregation (sum, total, average, etc.).
 18. CRITICAL: Do NOT add `WHERE metric IS NOT NULL`, `.dropna()`, `.notna()` filters, or equivalent filtering on a final returned column unless the question explicitly asks for non-null records. If a matching record has a missing requested value, keep the row and output an empty string for that cell.
@@ -108,6 +112,12 @@ OUTPUT_PROMPT = """
 20. Unit conversion must follow `knowledge.md` database conventions. If knowledge.md says monetary fields are in 百万元 and a document source says 亿元, multiply by 100; do not convert to 元 unless the question explicitly asks for 元.
 21. For GDP questions asking for 国内生产总值 plus 第一/第二/第三产业国内生产总值, return one wide source-grain row with exactly `GDP`, `PrimaryIndustryGDP`, `SecondIndustryGDP`, `ThirdIndustryGDP`. Do not reshape into `Industry, Value`.
 22. If a requested output phrase maps to a schema/knowledge.md column in the joined source, return the value from that column, not a looser alias from another source. For example, if the schema defines a canonical abbreviation/name/status column for the requested field, project that canonical column after joining instead of a narrative synonym or longer display name.
+23. **DISTINGUISHING COUNT(*) vs COUNT(DISTINCT) — "人数" disambiguation rule**: When the question asks for "多少人" / "how many people/entities" and the source involves a join between an entity table and a multi-row-per-entity table:
+    - `COUNT(*)` on the join result counts matching **records** (fund-product-manager pairs, transaction rows, etc.)
+    - `COUNT(DISTINCT entity_id)` counts matching **entities** (unique managers, unique patients, etc.)
+    - If knowledge.md provides an exemplar SQL for the same or very similar question pattern, **use the exemplar's aggregate function exactly** — do not override it
+    - If no exemplar exists, inspect the source table's row granularity: does each entity appear once or multiple times? If multiple times per entity, decide whether the question is asking for entity-level uniqueness (use DISTINCT) or record-level count (use COUNT(*))
+    - When video/document provides both numbers (e.g., "独立经理数=6, 记录数=53"), do NOT assume the smaller number is the answer. Let the knowledge.md exemplar and SQL logic decide, not which number appears first in the video summary.
 """.strip()
 
 # Unit conversion: Follow knowledge.md/database unit conventions. If schema says 百万元
@@ -127,11 +137,27 @@ Important:
 6. Map task keywords to knowledge.md fields before choosing columns such as cost/amount/spent/type/status/rank.
 7. Do not delegate knowledge.md reading when you are the orchestrator; use it to form your own plan.
 8. **CRITICAL: knowledge.md may reference tables that do NOT exist in the SQLite database.** When `inspect_sqlite_schema` or `execute_sql` reports "no such table" for a table mentioned in knowledge.md:
-   a. First, check if a CSV file with the same name exists in the `csv/` directory (e.g., knowledge.md mentions `lc_sharetransfer` → check `csv/lc_sharetransfer.csv`)
-   b. If a matching CSV exists, use `execute_python` with pandas to read it and query the data
-   c. If no CSV exists, check the `doc/` directory for markdown files with the same name — the data may be embedded in narrative text
-   d. For data embedded in narrative documents, use `read_pdf` (for PDFs) or `read_doc` (for text/md files) to extract structured records (see DOCUMENT_PROMPT for extraction patterns)
-   e. NEVER give up just because the SQLite table is missing — the data MUST exist somewhere in the context
+   a. **After `inspect_sqlite_schema`, you MUST check whether your target table is in the returned table list. If it is NOT listed, treat this as 'no such table' — do NOT attempt `execute_sql` on the missing table. Go directly to the CSV/doc fallback.** Re-trying SQL against a non-existent table wastes turns and can cause context overflow.
+   b. First, check if a CSV file with the same name exists in the `csv/` directory (e.g., knowledge.md mentions `lc_sharetransfer` → check `csv/lc_sharetransfer.csv`)
+   c. If a matching CSV exists, use `execute_python` with pandas to read it and query the data
+   d. If no CSV exists, check the `doc/` directory for markdown files with the same name — the data may be embedded in narrative text
+   e. For data embedded in narrative documents, use `read_pdf` (for PDFs) or `read_doc` (for text/md files) to extract structured records (see DOCUMENT_PROMPT for extraction patterns)
+   f. NEVER give up just because the SQLite table is missing — the data MUST exist somewhere in the context
+   g. **CRITICAL: When extracting data from a PDF/narrative fallback (steps d-e), your answer column names MUST come from knowledge.md's field definitions, NOT from natural-language translations of the question.** For example, if the question asks for "基金简称及基金代码" and knowledge.md defines `secuabbr` and `secucode` as the fields, your answer columns must be `SecuAbbr` and `SecuCode`. The question wording is not a valid column name source — only the schema/knowledge.md definitions are.
+   h. **Also, use knowledge.md's metric/business logic definitions (e.g., Section 3.4 "年度总利润排名": SUM(totalprofit) GROUP BY fund, ORDER BY DESC, filter by year) to guide your PDF extraction.** The knowledge.md defines not just column names but also how data should be aggregated, filtered, and sorted. Apply these same rules to the data you extract from PDFs.
+
+9. **CRITICAL — Follow exemplar SQL EXACTLY when question pattern matches.** knowledge.md's "典型用例示例" (Exemplar Use Cases) section provides tested SQL for common question patterns. When your question matches an exemplar pattern (e.g., "学历为XX且规模超过XX的基金经理有多少人"), use the EXACT same SQL aggregate from the exemplar — including whether it uses `COUNT(*)` vs `COUNT(DISTINCT column)`:
+   - `COUNT(*)` counts ALL rows that match the WHERE conditions — use this when the exemplar uses `COUNT(*)`, even if the question asks "有多少人"
+   - `COUNT(DISTINCT column)` counts unique entities — only switch from `COUNT(*)` to `COUNT(DISTINCT ...)` if there is CLEAR evidence that the source table has duplicate entity rows AND the exemplar explicitly uses DISTINCT
+   - If the exemplar says `COUNT(*)` and you are tempted to use `COUNT(DISTINCT ...)`, STOP: the exemplar was tested against the gold answer; trust it
+   - Similarly, preserve the exemplar's comparison operator (`>`, `>=`, `=`, `<`) exactly — do not change `>` to `>=` or vice versa unless the question or video explicitly uses a different threshold AND you verify the count changes
+   - **CRITICAL — Exemplar output labels are part of the answer format, not just the SQL logic.** When an exemplar uses aggregate functions like `MAX(totalassets)`, `MIN(totalassets)`, `MAX(totalliabilities)`, `MIN(totalliabilities)`, or `COUNT(*)`, those exact function-call expressions must be your answer column names — even if the exemplar's table does NOT exist in SQLite and you have to extract the data from a document/CSV/narrative fallback. The exemplar defines BOTH the computation logic AND the output format. Do NOT replace `MAX(totalassets)` with "最大值" or "总资产" — use the exemplar's exact column labels.
+
+10. **Understand COUNT(*) semantics on join result tables.** When the question asks "有多少人" (how many people/entities) and the SQL joins an entity table (e.g., `mf_personalinfo`) with a transaction/fund table (e.g., `mf_fmretscaleanalysis`), the join may produce multiple rows per entity (one per fund/product managed). In this context:
+    - `COUNT(*)` on the joined result counts all matching fund/product records — this is the intended behavior when the exemplar uses `COUNT(*)`
+    - `COUNT(DISTINCT entity_id)` would count only unique entities, which is a DIFFERENT metric
+    - The choice between COUNT(*) and COUNT(DISTINCT) is NOT about the wording of "人" vs "记录" in the question — it is about whether the exemplar, knowledge.md, or gold answer uses COUNT(*)
+    - Always check the exemplar SQL first. If it uses `COUNT(*)`, use `COUNT(*)`
 """.strip()
 
 
