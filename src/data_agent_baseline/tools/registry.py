@@ -402,7 +402,23 @@ def _normalize_answer_input(action_input: dict[str, Any], context_dir: Any = Non
                     resolved_path = candidate_path
                     logger.info(f"Found file at: {resolved_path}")
                     break
-            
+
+            # Prefer _generated version when it exists (it has complete data from execute_python)
+            if resolved_path and resolved_path.exists():
+                generated_path = resolved_path.with_name(
+                    f"{resolved_path.stem}_generated{resolved_path.suffix}"
+                )
+                if generated_path.exists():
+                    with open(resolved_path) as _f:
+                        orig_rows = sum(1 for _ in _f) - 1
+                    with open(generated_path) as _f:
+                        gen_rows = sum(1 for _ in _f) - 1
+                    if gen_rows > orig_rows:
+                        logger.info(
+                            f"Preferring _generated file ({gen_rows} rows) over original ({orig_rows} rows): {generated_path}"
+                        )
+                        resolved_path = generated_path
+
             if resolved_path and resolved_path.exists():
                 columns = []
                 rows = []
@@ -521,6 +537,8 @@ def _extract_expected_answer_row_count(validation_context: Any) -> int | None:
     patterns = [
         r"\bexpected[_\s-]*(?:row[_\s-]*)?count\b\s*[:=]\s*(\d+)",
         r"\bsource[_\s-]*(?:row[_\s-]*)?count\b\s*[:=]\s*(\d+)",
+        r"\bsource\s+rows?\b\s*[:=]\s*(\d+)",
+        r"\btotal\s+rows?\b\s*[:=]\s*(\d+)",
         r"\bkeyword[_\s-]*(?:count|occurrences?)\b\s*[:=]\s*(\d+)",
         r"\b(?:row|record|value)s?\s+in\s+source\b\s*[:=]\s*(\d+)",
         r"\b(?:rows|records|values)\s+with\b[^\r\n\\:=]{0,120}[:=]\s*(\d+)",

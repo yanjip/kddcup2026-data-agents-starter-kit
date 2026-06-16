@@ -658,6 +658,8 @@ Use the information above from the video to help answer the question.
         self._subagent_results = {}
         self._repeat_action_counts = {}
         self._pending_runtime_hints = []
+        fork_subagent_used = False
+        fork_reminder_count = 0
 
         # 先获取视频摘要
         video_summary = None
@@ -794,6 +796,7 @@ Use the information above from the video to help answer the question.
 
                 # Handle fork_subagent action internally (not through tool registry)
                 if model_step.action == "fork_subagent":
+                    fork_subagent_used = True
                     task_desc = model_step.action_input.get("task_description", "")
                     task_ctx = model_step.action_input.get("task_context", "")
                     expected_out = model_step.action_input.get("expected_output", "")
@@ -902,6 +905,68 @@ Use the information above from the video to help answer the question.
                     )
                     self._record_step(step_record)
                     continue
+
+                # Runtime enforcement: hard/extreme tasks MUST use fork_subagent (最多提醒1次)
+                is_hard_or_extreme = task.difficulty.lower() in {"hard", "extreme"}
+                if is_hard_or_extreme and not fork_subagent_used and fork_reminder_count < 2 and step_index >= 3:
+                    fork_reminder_count += 1
+                    logger.warning(f"Hard/extreme task not using fork_subagent at step {step_index}. Injecting mandatory reminder.")
+                    if fork_reminder_count == 0:
+                        forced_reminder = (
+                            "\n\n⚠️ CRITICAL REMINDER: This is a HARD/EXTREME difficulty task. "
+                            "You MUST use fork_subagent to delegate sub-tasks. "
+                            "You have NOT used any subagent yet. "
+                            "Please fork at least one subagent NOW to proceed with parallel processing. "
+                            "Do NOT attempt to solve this entirely by yourself."
+                        )
+                    else:
+                        forced_reminder = (
+                            "\n\n⚠️ CRITICAL REMINDER: This is a HARD/EXTREME difficulty task. "
+                            "You may use fork_subagent to delegate sub-tasks. "
+                            "You have used subagent(s) before. "
+                            "Please fork more subagent to proceed with parallel processing. "
+                            "Do NOT attempt to solve this entirely by yourself."
+                        )
+                    messages.append(ModelMessage(role="user", content=forced_reminder))
+
+                    # Re-generate response with the reminder
+                    raw_response = await self.model.complete(messages, task.context_dir)
+                    try:
+                        model_step = parse_model_step(raw_response)
+                        if model_step.action == "fork_subagent":
+                            fork_subagent_used = True
+                            task_desc = model_step.action_input.get("task_description", "")
+                            task_ctx = model_step.action_input.get("task_context", "")
+                            expected_out = model_step.action_input.get("expected_output", "")
+
+                            fork_request = ForkRequest(
+                                task_description=task_desc,
+                                task_context=task_ctx,
+                                expected_output=expected_out
+                            )
+                            self._pending_subagent_requests.append(fork_request)
+                            logger.info(f"Queued subagent request after reminder: {task_desc[:50]}...")
+
+                            observation = {
+                                "ok": True,
+                                "tool": "fork_subagent",
+                                "status": "queued",
+                                "message": f"Subagent request queued. Total pending: {len(self._pending_subagent_requests)}",
+                            }
+
+                            step_record = OrchestratorStepRecord(
+                                step_index=step_index,
+                                thought=model_step.thought,
+                                action=model_step.action,
+                                action_input=model_step.action_input,
+                                raw_response=raw_response,
+                                observation=observation,
+                                ok=True,
+                            )
+                            self._record_step(step_record)
+                            continue
+                    except Exception as e:
+                        logger.error(f"Failed to parse model response after reminder: {e}")
 
                 # 如果有待执行的 subagent 请求，先并行执行它们
                 if self._pending_subagent_requests and model_step.action != "fork_subagent":

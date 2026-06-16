@@ -98,11 +98,24 @@ def read_json_preview(task: PublicTask, relative_path: str, *, max_chars: int = 
     path = resolve_context_path(task, relative_path)
     payload = json.loads(path.read_text())
     preview = json.dumps(payload, ensure_ascii=False, indent=2)
-    return {
+    total_chars = len(preview)
+    is_truncated = total_chars > max_chars
+    result: dict[str, object] = {
         "path": relative_path,
         "preview": preview[:max_chars],
-        "truncated": len(preview) > max_chars,
+        "total_chars": total_chars,
+        "max_chars": max_chars,
+        "truncated": is_truncated,
     }
+    if is_truncated:
+        result["truncated_chars"] = total_chars - max_chars
+        result["truncation_warning"] = (
+            f"PREVIEW TRUNCATED: showing only first {max_chars} of {total_chars} total characters "
+            f"({total_chars - max_chars} characters omitted). "
+            "The data is incomplete — use execute_python to read the full file if needed, "
+            "or increase max_chars."
+        )
+    return result
 
 
 def read_doc_preview(task: PublicTask, relative_path: str, *, max_chars: int = 100000) -> dict[str, object]:

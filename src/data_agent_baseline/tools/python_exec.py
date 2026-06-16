@@ -157,10 +157,12 @@ def _move_generated_context_files(
         rel_path = path.relative_to(context_root)
         target = output_dir / rel_path
         target.parent.mkdir(parents=True, exist_ok=True)
+        actual_name = rel_path.as_posix()
+        # 如果目标已存在，直接覆盖（新生成的文件是最新版本，应优先使用）
         if target.exists():
-            target = target.with_name(f"{target.stem}_generated{target.suffix}")
+            target.unlink()
         shutil.move(path.as_posix(), target.as_posix())
-        moved.append(rel_path.as_posix())
+        moved.append(actual_name)
     return moved
 
 

@@ -47,7 +47,7 @@ CORE_PROMPT = """
 5. If a tool call fails, read the error and fix the input format or switch strategy. If the same code/tool fails twice, the third attempt MUST use a different approach.
 6. For relationship counts, use `DISTINCT` or Python `set()` to avoid double-counting.
 7. If the task expects one value or a small result set, verify your output is not returning too many rows.
-8. Keep empty/null values as empty strings in the final answer. Never substitute missing values with data from another column, and never drop a requested record just because one returned value is null/empty.
+8. CRITICAL - Null/empty value handling: Keep empty/null values as empty strings in the final answer. Never use `WHERE column IS NOT NULL` in SQL queries to filter out null values — this silently drops records and produces an incomplete answer. Never substitute missing values with data from another column, and never drop a requested record just because one returned value is null/empty.
 9. All file paths are relative to the task context directory. Use exact paths from `list_context`; do not add a `context/` prefix.
 10. Once you have uniquely identified the needed record/entity set and computed the requested final value/table, call `answer` immediately. Do not keep searching for fields the question did not request.
 11. If a later broad search or fragile regex contradicts an earlier precise lookup, return to the precise evidence instead of overwriting it.
@@ -146,7 +146,11 @@ TABULAR_PROMPT = """
 6. Do not compute final aggregates from previews, samples, truncated tool output, or default-limited query results. Load/query the full source data.
 7. CRITICAL: When returning records as final answer, you MUST return ALL matching records, NOT just a sample or first few rows. ALWAYS collect and return the COMPLETE result set.
 8. When using execute_python to query data, do NOT just print the first few rows. ALWAYS collect ALL results and ensure the complete set is returned in the answer.
-9. CRITICAL: If your result set has 50 rows or more, FIRST use `save_result_to_file` to save the complete results to a CSV file, then use `answer` to submit. This ensures large datasets are preserved without truncation.
+9. CRITICAL - Large result sets: If your result set has 50 rows or more, DO NOT try to pass all rows inline to `save_result_to_file` or `answer` — the LLM cannot generate hundreds of rows correctly. Instead:
+   a. Use `execute_python` to query all data and save to a CSV file with a distinct name.
+   b. Then call `answer` with `"path": "your_filename.csv"` to submit from the saved file.
+   c. If a file with the same name already exists, the system automatically overwrites it with the new content. This ensures the latest version is always used.
+   d. Example workflow: `execute_python` to write CSV → `answer` with `"path": "your_filename.csv"`.
 10. EXTREMELY IMPORTANT: Before calling `answer`, verify you have included ALL matching records. Check the total count of records and confirm you are returning every single one, not just a subset.
 """.strip()
 
@@ -388,6 +392,7 @@ SQL_PROMPT = """
 3. Prefer SQL for joins/aggregation when tables are in a database, then optionally verify with pandas/raw Python.
 4. Use GROUP BY/HAVING for entity-level conditions over multiple rows.
 5. Use LEFT JOIN for optional attributes that must still appear in list/show answers.
+6. CRITICAL - Null preservation: Do NOT use `WHERE requested_field IS NOT NULL` on the final answer column. If a requested metric field is NULL for a qualifying record, keep the row and output an empty string. Only filter NULL on filter/join key columns, never on the answer value column itself.
 """.strip()
 
 

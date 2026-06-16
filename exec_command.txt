@@ -2,3 +2,5 @@ uv run dabench run-task task_418 --config configs/aliyun.yaml
 uv run dabench run-task task_418 --config configs/yunwu.yaml
 uv run dabench run-benchmark --config configs/aliyun.yaml
 uv run python evaluate.py --gold-dir demo_samples/output --prediction-dir artifacts/runs/aliyun_run_id_20
+
+.venv/bin/python .codex/skills/kdd-trace-analyzer/scripts/compare_prediction_gold.py /Users/yanjp/PycharmProjects/kddcup2026-data-agents-starter-kit/artifacts/runs/aaliyun_run_id_70/task_4

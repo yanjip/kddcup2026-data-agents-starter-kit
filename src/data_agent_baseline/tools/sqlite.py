@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import csv
 import json
+import re
 import sqlite3
 import tempfile
 from pathlib import Path
@@ -58,6 +59,22 @@ def inspect_sqlite_schema(path: Path) -> dict[str, object]:
     return result
 
 
+def _check_not_null_filter(sql: str) -> str | None:
+    """检测 SQL 中的 IS NOT NULL 过滤，返回警告信息或 None。"""
+    pattern = re.compile(r'\bIS\s+NOT\s+NULL\b', re.IGNORECASE)
+    if not pattern.search(sql):
+        return None
+
+    # 提取被过滤的列名
+    col_match = re.search(r'(\w+)\s+IS\s+NOT\s+NULL', sql, re.IGNORECASE)
+    col_name = col_match.group(1) if col_match else "unknown column"
+    return (
+        f"WARNING: Query uses `{col_name} IS NOT NULL` which filters out rows with null/empty values. "
+        "If the question asks for this column, null records MUST be included as empty strings in the final answer. "
+        "Do NOT drop records with null values."
+    )
+
+
 def execute_read_only_sql(path: Path, sql: str, *, limit: int = 10000) -> dict[str, object]:
     normalized_sql = sql.lstrip().lower()
     if not normalized_sql.startswith(("select", "with", "pragma")):
@@ -70,13 +87,20 @@ def execute_read_only_sql(path: Path, sql: str, *, limit: int = 10000) -> dict[s
 
     truncated = len(rows) > limit
     limited_rows = rows[:limit]
-    return {
+
+    result: dict[str, object] = {
         "path": str(path),
         "columns": column_names,
         "rows": [list(row) for row in limited_rows],
         "row_count": len(limited_rows),
         "truncated": truncated,
     }
+
+    warning = _check_not_null_filter(sql)
+    if warning:
+        result["warning"] = warning
+
+    return result
 
 
 # ---------------------------------------------------------------------------
