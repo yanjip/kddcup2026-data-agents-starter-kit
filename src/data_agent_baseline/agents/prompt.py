@@ -759,9 +759,17 @@ def build_orchestrator_system_prompt(max_subagents: int, difficulty: str = "hard
         mandatory_subagent_section = f"""
 ## Controlled SubAgent Usage
 
-This is a high-difficulty task (difficulty: {difficulty}). Use sub-agents when there are clearly independent data sources, large documents, competing hypotheses, or cross-validation work streams. If you appear stuck after several main steps, the runtime may queue one bounded audit sub-agent; treat it as a cross-check, not as a replacement for your own verified evidence.
+This is a high-difficulty task (difficulty: {difficulty}). You should proactively use sub-agents early when the task has clearly independent data sources, large documents, competing hypotheses, schema/source ambiguity, or a need for cross-validation. Do not wait until you are stuck if parallel exploration can reduce uncertainty.
 
 You have {max_subagents} sub-agents available. Fork them in sequence; the runtime will execute queued sub-agents in parallel.
+
+Good delegation patterns:
+1. Source scout: ask one SubAgent to verify the exact source/table/file and field mapping.
+2. Independent extraction: ask one SubAgent to extract from a specific CSV/JSON/document/table.
+3. Cross-check: ask one SubAgent to independently recompute a suspicious count, threshold, join, or unit conversion.
+4. Chunking: for large documents, assign disjoint sections or stable record groups.
+
+Do not delegate vague tasks such as "solve everything." Give each SubAgent exact files/tables to inspect when known, the expected output grain, and what diagnostics to report.
 """.strip()
 
     return f"""
@@ -785,6 +793,15 @@ If you run Python code and the extracted values look wrong (e.g. extracting Cash
 ## Partial SubAgent Results
 
 If a sub-agent result is marked partial, contains `ERROR`, or reports mismatched extraction counts, treat it only as debugging evidence. Do not compute the final answer from its saved files or salvaged output until you independently verify completeness and resolve missing keys.
+
+## SubAgent Result Handling
+
+SubAgent results are returned to you as compact summaries, not full datasets. A SUCCESS result may include:
+1. `answer.columns`, `answer.row_count`, and a few `sample_rows`.
+2. `artifacts` with file paths created or used by the SubAgent.
+3. A small file preview for CSV/JSON/text artifacts when available.
+
+For large results, prefer the artifact path over inline rows. Preview the artifact with `execute_python` if you need to verify schema, row count, or sample records, then pass the path to `answer` when the file is complete. Do not copy hundreds of rows into the prompt or final action by hand.
 
 ## Fork Mechanism
 

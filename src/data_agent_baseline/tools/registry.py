@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import json
 import math
 import re
 from pathlib import Path
@@ -595,6 +596,141 @@ def _validate_answer_completeness(
     )
 
 
+def _extract_not_null_sql_sources(validation_context: Any) -> list[dict[str, str]]:
+    if not isinstance(validation_context, dict):
+        return []
+    recent_observations = validation_context.get("recent_observations")
+    if not isinstance(recent_observations, list):
+        return []
+
+    sources: list[dict[str, str]] = []
+    for observation in recent_observations:
+        if not isinstance(observation, dict):
+            continue
+        action = str(observation.get("action", ""))
+        action_input_raw = observation.get("action_input")
+        action_input: dict[str, Any] = {}
+        if isinstance(action_input_raw, dict):
+            action_input = action_input_raw
+        elif isinstance(action_input_raw, str):
+            try:
+                parsed = json.loads(action_input_raw)
+                if isinstance(parsed, dict):
+                    action_input = parsed
+            except json.JSONDecodeError:
+                action_input = {}
+
+        if action in {"execute_sql", "execute_context_sql", "execute_sqlite_query", "read_sqlite", "query_sqlite"}:
+            sql = action_input.get("sql")
+            path = action_input.get("path")
+            if isinstance(sql, str):
+                sources.append({"sql": sql, "path": str(path or "")})
+            continue
+
+        if action == "execute_python":
+            code = action_input.get("code")
+            if not isinstance(code, str):
+                continue
+            connect_match = re.search(
+                r"sqlite3\.connect\(\s*['\"]([^'\"]+)['\"]\s*\)",
+                code,
+                flags=re.IGNORECASE,
+            )
+            db_path = connect_match.group(1) if connect_match else ""
+            for sql_match in re.finditer(
+                r"(select\s+[\s\S]{0,600}?from\s+[\w\"`\[\].]+[\s\S]{0,600}?is\s+not\s+null[\s\S]{0,200}?)['\"]\)?",
+                code,
+                flags=re.IGNORECASE,
+            ):
+                sources.append({"sql": sql_match.group(1), "path": db_path})
+    return sources
+
+
+def _parse_simple_not_null_query(sql: str) -> tuple[str, str] | None:
+    column_match = re.search(
+        r"\bwhere\b[\s\S]{0,300}?(?:\"|`|\[)?([A-Za-z_][\w]*)[\"`\]]?\s+is\s+not\s+null\b",
+        sql,
+        flags=re.IGNORECASE,
+    )
+    table_match = re.search(
+        r"\bfrom\s+(?:\"([^\".]+)\"|`([^`.]+)`|\[([^\].]+)\]|([A-Za-z_][\w]*))",
+        sql,
+        flags=re.IGNORECASE,
+    )
+    if not column_match or not table_match:
+        return None
+    table = next(group for group in table_match.groups() if group)
+    return table, column_match.group(1)
+
+
+def _count_table_rows_for_guard(context_dir: Any, db_path: str, table: str) -> int | None:
+    if context_dir is None or not db_path:
+        return None
+    import sqlite3
+
+    resolved_path = Path(str(db_path))
+    if not resolved_path.is_absolute():
+        resolved_path = Path(str(context_dir)) / db_path
+    try:
+        with sqlite3.connect(str(resolved_path)) as conn:
+            quoted_table = '"' + table.replace('"', '""') + '"'
+            value = conn.execute(f"SELECT COUNT(*) FROM {quoted_table}").fetchone()
+    except Exception:
+        return None
+    if not value:
+        return None
+    try:
+        return int(value[0])
+    except (TypeError, ValueError):
+        return None
+
+
+def _validate_answer_did_not_drop_null_rows(
+    task: PublicTask,
+    action_input: dict[str, Any],
+    columns: list[str],
+    rows: list[list[Any]],
+) -> ToolExecutionResult | None:
+    validation_context = action_input.get(ANSWER_VALIDATION_CONTEXT_KEY)
+    if validation_context is None:
+        return None
+
+    answer_columns = {_normalize_column_name(column) for column in columns}
+    for source in _extract_not_null_sql_sources(validation_context):
+        parsed = _parse_simple_not_null_query(source["sql"])
+        if parsed is None:
+            continue
+        table, filtered_column = parsed
+        if _normalize_column_name(filtered_column) not in answer_columns:
+            continue
+        source_row_count = _count_table_rows_for_guard(
+            task.context_dir,
+            source.get("path", ""),
+            table,
+        )
+        if source_row_count is None or len(rows) >= source_row_count:
+            continue
+        return ToolExecutionResult(
+            ok=False,
+            content={
+                "status": "blocked",
+                "reason": "answer_dropped_null_rows_from_requested_column",
+                "message": (
+                    "Null-preservation guard blocked final answer: recent SQL/Python filtered "
+                    f"`{filtered_column} IS NOT NULL` from `{table}`, but `{filtered_column}` is a final "
+                    f"answer column. The source table has {source_row_count} row(s), while the answer has "
+                    f"{len(rows)} row(s). Re-query without the NOT NULL filter and keep null cells as empty strings."
+                ),
+                "filtered_column": filtered_column,
+                "source_table": table,
+                "source_row_count": source_row_count,
+                "answer_row_count": len(rows),
+            },
+            is_terminal=False,
+        )
+    return None
+
+
 def _load_knowledge_column_names(context_dir: Any) -> list[str]:
     if context_dir is None:
         return []
@@ -862,6 +998,15 @@ def _answer(task: PublicTask, action_input: dict[str, Any]) -> ToolExecutionResu
         list(columns),
         normalized_rows,
     )
+    null_filter_error = _validate_answer_did_not_drop_null_rows(
+        task,
+        action_input,
+        list(columns),
+        normalized_rows,
+    )
+    if null_filter_error is not None:
+        return null_filter_error
+
     completeness_error = _validate_answer_completeness(action_input, normalized_rows)
     if completeness_error is not None:
         return completeness_error
@@ -1050,7 +1195,7 @@ def create_default_tool_registry(include_fork_subagent: bool = True) -> ToolRegi
     if include_fork_subagent:
         specs["fork_subagent"] = ToolSpec(
             name="fork_subagent",
-            description="[RESOURCE-INTENSIVE] Fork a sub-agent to handle a parallel sub-task. Use this ONLY when you have identified CLEARLY INDEPENDENT work streams. Each sub-agent consumes a slot (max N total). If sub-agents fail, use other tools instead of retrying fork_subagent.",
+            description="[RESOURCE-INTENSIVE] Fork a sub-agent to handle a parallel sub-task. For hard/extreme tasks, use this proactively for independent source scouting, large-document chunks, competing hypotheses, or cross-checks. Each sub-agent consumes a slot (max N total). Sub-agent outputs return compact summaries plus artifact paths; preview large artifacts before finalizing.",
             input_schema={
                 "task_description": "Description of the sub-task",
                 "task_context": "Context information for the sub-task",

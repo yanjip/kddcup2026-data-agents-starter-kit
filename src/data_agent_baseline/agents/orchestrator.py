@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import csv
 import json
 import logging
+import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -238,10 +240,9 @@ Use the information above from the video to help answer the question.
                 subagent_context += f"\n### {subagent.name}\n"
                 subagent_context += f"Steps taken: {len(subagent.state.steps)}\n"
                 if result and result.success and not result.is_partial and result.result:
-                    answer_dict = result.result.to_dict()
+                    result_summary = self._summarize_fork_result(task, result)
                     subagent_context += "Status: SUCCESS\n"
-                    subagent_context += f"Result columns: {answer_dict.get('columns', [])}\n"
-                    subagent_context += f"Result rows: {answer_dict.get('rows', [])}\n"
+                    subagent_context += f"Result summary: {json.dumps(result_summary, ensure_ascii=False, default=str)}\n"
                 elif result and result.is_partial:
                     subagent_context += "Status: PARTIAL - diagnostic only, not an answer\n"
                     if result.error:
@@ -251,17 +252,18 @@ Use the information above from the video to help answer the question.
                 elif result and not result.success:
                     subagent_context += f"Status: FAILED - {result.error or 'unknown error'}\n"
                 elif subagent.state.answer:
-                    answer_dict = subagent.state.answer.to_dict()
+                    result_summary = self._summarize_answer_table(subagent.state.answer)
                     subagent_context += "Status: SUCCESS\n"
-                    subagent_context += f"Result columns: {answer_dict.get('columns', [])}\n"
-                    subagent_context += f"Result rows: {answer_dict.get('rows', [])}\n"
+                    subagent_context += f"Result summary: {json.dumps(result_summary, ensure_ascii=False, default=str)}\n"
                 elif subagent.state.failure_reason:
                     subagent_context += f"Status: FAILED - {subagent.state.failure_reason}\n"
                 else:
                     subagent_context += "Status: INCOMPLETE\n"
             subagent_context += (
                 "\nIMPORTANT: Only SUCCESS SubAgent results are authoritative. "
-                "PARTIAL/FAILED SubAgents are diagnostics only; do not treat their output as a final dataset.\n"
+                "PARTIAL/FAILED SubAgents are diagnostics only; do not treat their output as a final dataset. "
+                "For large SUCCESS results, use the provided file path with `answer`, or preview the file "
+                "with `execute_python` before finalizing. Do not ask the model to ingest every row inline.\n"
             )
             messages.append(ModelMessage(role="user", content=subagent_context))
 
@@ -389,6 +391,7 @@ Use the information above from the video to help answer the question.
                 {
                     "step_index": step.step_index,
                     "action": step.action,
+                    "action_input": json.dumps(step.action_input, ensure_ascii=False, sort_keys=True, default=str)[:4000],
                     "ok": step.ok,
                     "thought": str(step.thought)[:2000],
                     "content": str(content)[:4000],
@@ -481,6 +484,167 @@ Use the information above from the video to help answer the question.
         )
         return True
 
+    def _resolve_process_file_path(self, task: PublicTask, raw_path: str) -> Path | None:
+        if not raw_path:
+            return None
+
+        candidate = Path(raw_path)
+        candidates: list[Path] = []
+        if candidate.is_absolute():
+            candidates.append(candidate)
+        task_output_dir = os.environ.get("TASK_OUTPUT_DIR")
+        if task_output_dir:
+            candidates.append(Path(task_output_dir) / raw_path)
+        candidates.append(Path(str(task.context_dir)) / raw_path)
+        candidates.append(candidate)
+
+        for path in candidates:
+            try:
+                if path.exists() and path.is_file():
+                    return path
+            except OSError:
+                continue
+        return None
+
+    def _preview_process_file(self, path: Path, *, max_rows: int = 5, max_chars: int = 1200) -> dict[str, Any]:
+        suffix = path.suffix.lower()
+        preview: dict[str, Any] = {"path": str(path), "size_bytes": None}
+        try:
+            preview["size_bytes"] = path.stat().st_size
+        except OSError:
+            pass
+
+        try:
+            if suffix in {".csv", ".tsv"}:
+                delimiter = "\t" if suffix == ".tsv" else ","
+                with path.open(newline="", encoding="utf-8", errors="replace") as handle:
+                    reader = csv.reader(handle, delimiter=delimiter)
+                    rows = []
+                    for index, row in enumerate(reader):
+                        rows.append(row)
+                        if index >= max_rows:
+                            break
+                preview["format"] = suffix.lstrip(".")
+                preview["header"] = rows[0] if rows else []
+                preview["sample_rows"] = rows[1:]
+                return preview
+
+            if suffix == ".json":
+                text = path.read_text(encoding="utf-8", errors="replace")
+                parsed = json.loads(text)
+                preview["format"] = "json"
+                if isinstance(parsed, dict):
+                    preview["keys"] = list(parsed.keys())[:20]
+                    columns = parsed.get("columns")
+                    rows = parsed.get("rows")
+                    if isinstance(columns, list):
+                        preview["columns"] = columns
+                    if isinstance(rows, list):
+                        preview["sample_rows"] = rows[:max_rows]
+                        preview["row_count_hint"] = len(rows)
+                elif isinstance(parsed, list):
+                    preview["sample_items"] = parsed[:max_rows]
+                    preview["row_count_hint"] = len(parsed)
+                return preview
+
+            preview["format"] = suffix.lstrip(".") or "text"
+            preview["text_preview"] = path.read_text(encoding="utf-8", errors="replace")[:max_chars]
+            return preview
+        except Exception as exc:  # noqa: BLE001
+            preview["preview_error"] = str(exc)
+            return preview
+
+    def _extract_subagent_artifacts(self, task: PublicTask, result: ForkResult) -> list[dict[str, Any]]:
+        artifacts: list[dict[str, Any]] = []
+        seen: set[str] = set()
+
+        def add_artifact(source: str, raw_path: str, metadata: dict[str, Any] | None = None) -> None:
+            if not raw_path:
+                return
+            key = f"{source}:{raw_path}"
+            if key in seen:
+                return
+            seen.add(key)
+            resolved_path = self._resolve_process_file_path(task, raw_path)
+            artifact: dict[str, Any] = {
+                "source": source,
+                "path": raw_path,
+                "resolved_path": str(resolved_path) if resolved_path else None,
+            }
+            if metadata:
+                artifact.update(metadata)
+            if resolved_path:
+                artifact["preview"] = self._preview_process_file(resolved_path)
+            artifacts.append(artifact)
+
+        for step in result.steps:
+            action_input = step.action_input if isinstance(step.action_input, dict) else {}
+            observation = step.observation if isinstance(step.observation, dict) else {}
+            content = observation.get("content") if isinstance(observation.get("content"), dict) else {}
+
+            if step.action == "answer":
+                for key in ("path", "table_path", "csv_path"):
+                    raw_path = action_input.get(key)
+                    if isinstance(raw_path, str):
+                        add_artifact(
+                            "answer_input",
+                            raw_path,
+                            {"path_key": key, "usage": "Can be passed to the main `answer` tool after verification."},
+                        )
+
+            if step.action == "save_result_to_file" and isinstance(content, dict):
+                raw_path = content.get("file_path") or content.get("file_name")
+                if isinstance(raw_path, str):
+                    add_artifact(
+                        "save_result_to_file",
+                        raw_path,
+                        {
+                            "file_name": content.get("file_name"),
+                            "format": content.get("format"),
+                            "column_count": content.get("column_count"),
+                            "row_count": content.get("row_count"),
+                            "usage": "Preview with `execute_python`, then pass this path to `answer` if complete.",
+                        },
+                    )
+
+            if step.action == "execute_python" and isinstance(content, dict):
+                moved_files = content.get("moved_generated_files")
+                if isinstance(moved_files, list):
+                    for moved_file in moved_files:
+                        if isinstance(moved_file, str):
+                            add_artifact(
+                                "execute_python_generated_file",
+                                moved_file,
+                                {"usage": "Generated process file; inspect before using as final evidence."},
+                            )
+
+        return artifacts
+
+    def _summarize_answer_table(self, answer: AnswerTable | None, *, max_rows: int = 5) -> dict[str, Any] | None:
+        if answer is None:
+            return None
+        return {
+            "columns": list(answer.columns),
+            "column_count": len(answer.columns),
+            "row_count": len(answer.rows),
+            "sample_rows": answer.rows[:max_rows],
+            "truncated": len(answer.rows) > max_rows,
+        }
+
+    def _summarize_fork_result(self, task: PublicTask, result: ForkResult) -> dict[str, Any]:
+        summary: dict[str, Any] = {
+            "subagent_name": result.subagent_name,
+            "success": result.success,
+            "is_partial": result.is_partial,
+            "answer": self._summarize_answer_table(result.result),
+            "artifacts": self._extract_subagent_artifacts(task, result),
+        }
+        if result.summary:
+            summary["diagnostic_summary"] = result.summary[:2000]
+        if result.error:
+            summary["error"] = result.error
+        return summary
+
     async def _execute_pending_subagents_parallel(self, task: PublicTask) -> list[ForkResult]:
         """并行执行所有待处理的 subagent 请求（使用 asyncio）"""
         if not self._pending_subagent_requests:
@@ -548,6 +712,7 @@ Use the information above from the video to help answer the question.
 
     def _record_parallel_subagent_results(
         self,
+        task: PublicTask,
         step_index: int,
         parallel_results: list[ForkResult],
     ) -> dict[str, Any]:
@@ -565,7 +730,9 @@ Use the information above from the video to help answer the question.
                     "success": r.success,
                     "is_partial": getattr(r, 'is_partial', False),
                     "summary": getattr(r, "summary", None),
-                    "result": r.result if (r.success and not r.is_partial) else None,
+                    "result_summary": self._summarize_fork_result(task, r)
+                    if (r.success and not r.is_partial)
+                    else None,
                     "result_details": {
                         "is_answer_table": hasattr(r.result, 'columns') and hasattr(r.result, 'rows'),
                         "column_count": len(r.result.columns) if (hasattr(r.result, 'columns')) else None,
@@ -710,7 +877,7 @@ Use the information above from the video to help answer the question.
                     len(self._pending_subagent_requests),
                 )
                 parallel_results = await self._execute_pending_subagents_parallel(enhanced_task)
-                self._record_parallel_subagent_results(step_index, parallel_results)
+                self._record_parallel_subagent_results(enhanced_task, step_index, parallel_results)
                 continue
 
             if self._queue_mandatory_audit_subagent(enhanced_task, step_index):
@@ -972,7 +1139,7 @@ Use the information above from the video to help answer the question.
                 if self._pending_subagent_requests and model_step.action != "fork_subagent":
                     logger.info(f"Executing {len(self._pending_subagent_requests)} pending subagents before {model_step.action}")
                     parallel_results = await self._execute_pending_subagents_parallel(enhanced_task)
-                    self._record_parallel_subagent_results(step_index, parallel_results)
+                    self._record_parallel_subagent_results(enhanced_task, step_index, parallel_results)
 
                     # 关键修复：如果模型试图在 subagent 结果返回前提交 answer，拦截此操作
                     # 仅当有完整成功的 subagent 结果时才拦截；partial 不应阻止主 agent 提交。
