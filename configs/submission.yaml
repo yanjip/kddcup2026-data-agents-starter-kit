@@ -6,10 +6,10 @@ agent:
   api_base: https://dashscope.aliyuncs.com/compatible-mode/v1
   api_key: ""
   max_steps: 30
-  temperature: 0.25
-  max_main_steps: 35
+  temperature: 0.28
+  max_main_steps: 38
   max_subagent_steps: 20
-  max_subagents: 6
+  max_subagents: 4
 
 run:
   output_dir: /output

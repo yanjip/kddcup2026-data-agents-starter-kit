@@ -22,6 +22,7 @@ score/
 # IDE
 .vscode/
 .idea/
+tests/
 
 # macOS
 .DS_Store

@@ -52,6 +52,41 @@ CONTEXT_ONLY_ANSWER_COLUMNS = {
 
 ANSWER_VALIDATION_CONTEXT_KEY = "__validation_context"
 
+# Context columns often use terse English schema names while questions are written
+# in another language.  Literal substring matching alone is therefore not enough
+# to decide whether projecting one of these columns away is safe.  Keep these
+# aliases about concepts (not task-specific values) so the projection guard remains
+# useful across datasets and languages.
+QUESTION_ALIASES_BY_COLUMN_CONCEPT: dict[str, tuple[str, ...]] = {
+    "year": ("year", "whichyear", "whatyear", "年份", "年度", "哪年", "哪一年", "何年"),
+    "month": ("month", "whichmonth", "whatmonth", "月份", "哪月", "哪个月", "何月"),
+    "date": ("date", "whichdate", "whatdate", "日期", "哪天", "哪一天", "何日"),
+    "province": ("province", "whichprovince", "省份", "哪个省", "哪一省"),
+    "region": ("region", "area", "whichregion", "地区", "区域", "哪个地区", "哪个区域"),
+    "identifier": ("identifier", "whichid", "编号", "标识符"),
+    "code": ("code", "whichcode", "代码", "编码"),
+}
+
+COLUMN_CONCEPTS: dict[str, str] = {
+    "year": "year",
+    "年份": "year",
+    "month": "month",
+    "月份": "month",
+    "date": "date",
+    "日期": "date",
+    "enddate": "date",
+    "province": "province",
+    "provincename": "province",
+    "省份": "province",
+    "region": "region",
+    "area": "region",
+    "地区": "region",
+    "id": "identifier",
+    "编号": "identifier",
+    "code": "code",
+    "代码": "code",
+}
+
 
 @dataclass(frozen=True, slots=True)
 class ToolSpec:
@@ -143,7 +178,16 @@ def _extract_document_record_groups(task: PublicTask, action_input: dict[str, An
 
     record_pattern = str(
         action_input.get("record_pattern")
-        or r"(?:record|entry|case|记录|档案|条目)\s*([A-Za-z0-9_-]+)"
+        or (
+            r"(?:"
+            r"record|entry|case|"
+            r"registered\s+(?:as|under)|identified\s+as|"
+            r"(?:strategic\s+)?(?:unit|asset|portfolio\s+asset)\s+identified\s+as|"
+            r"\b(?:unit|asset)\s+(?=\d)|"
+            r"strategic\s+unit\s+registered\s+as|"
+            r"记录|档案|条目"
+            r")\s*([A-Za-z0-9_-]+)"
+        )
     )
     try:
         record_re = re.compile(record_pattern, flags=re.IGNORECASE)
@@ -841,7 +885,16 @@ def _question_mentions_column(question: str, column: str) -> bool:
     column_norm = _normalize_column_name(column)
     if not column_norm:
         return False
-    return column_norm in question_norm or column in question
+    if column_norm in question_norm or column in question:
+        return True
+
+    concept = COLUMN_CONCEPTS.get(column_norm)
+    if concept is None:
+        return False
+    return any(
+        _normalize_column_name(alias) in question_norm
+        for alias in QUESTION_ALIASES_BY_COLUMN_CONCEPT[concept]
+    )
 
 
 def _question_asks_for_breakdown(question: str) -> bool:
@@ -860,6 +913,77 @@ def _question_asks_for_breakdown(question: str) -> bool:
         "summarize by",
     )
     return any(marker in question_lower for marker in breakdown_markers)
+
+
+def _question_asks_for_unique_entities(question: str, columns: list[str]) -> bool:
+    """Return whether the requested output is an entity set rather than source rows."""
+    question_norm = _normalize_column_name(question)
+    detail_markers = (
+        "record",
+        "records",
+        "rawdata",
+        "datarows",
+        "数据记录",
+        "原始记录",
+        "明细",
+        "每条",
+        "逐条",
+    )
+    if any(_normalize_column_name(marker) in question_norm for marker in detail_markers):
+        return False
+
+    selection_markers = (
+        "which",
+        "who",
+        "qualify",
+        "qualifying",
+        "哪些",
+        "哪一些",
+        "谁",
+        "符合",
+        "满足",
+        "达标",
+    )
+    if not any(_normalize_column_name(marker) in question_norm for marker in selection_markers):
+        return False
+
+    identity_markers = (
+        "name",
+        "label",
+        "entity",
+        "名称",
+        "姓名",
+        "简称",
+        "主体",
+    )
+    return any(
+        any(marker in _normalize_column_name(column) for marker in identity_markers)
+        for column in columns
+    )
+
+
+def _deduplicate_entity_rows(
+    question: str,
+    columns: list[str],
+    rows: list[list[Any]],
+) -> tuple[list[list[Any]], int]:
+    if not _question_asks_for_unique_entities(question, columns):
+        return rows, 0
+
+    unique_rows: list[list[Any]] = []
+    seen: set[tuple[Any, ...]] = set()
+    for row in rows:
+        try:
+            key = tuple(row)
+            if key in seen:
+                continue
+            seen.add(key)
+        except TypeError:
+            # Answer cells should be scalar, but retain unusual values rather than
+            # risking an unsafe lossy transformation.
+            return rows, 0
+        unique_rows.append(row)
+    return unique_rows, len(rows) - len(unique_rows)
 
 
 def _project_answer_columns_for_question(
@@ -1011,6 +1135,14 @@ def _answer(task: PublicTask, action_input: dict[str, Any]) -> ToolExecutionResu
     if completeness_error is not None:
         return completeness_error
 
+    # Completeness is checked against source rows first.  Entity-selection questions
+    # then collapse duplicate source occurrences into the unique entities requested.
+    normalized_rows, deduplicated_row_count = _deduplicate_entity_rows(
+        task.question,
+        list(columns),
+        normalized_rows,
+    )
+
     answer = AnswerTable(columns=list(columns), rows=normalized_rows)
     content: dict[str, Any] = {
         "status": "submitted",
@@ -1021,6 +1153,11 @@ def _answer(task: PublicTask, action_input: dict[str, Any]) -> ToolExecutionResu
         content["dropped_unrequested_columns"] = dropped_columns
         content["column_projection_note"] = (
             "Dropped context/filter columns not mentioned in the task question before final submission."
+        )
+    if deduplicated_row_count:
+        content["deduplicated_row_count"] = deduplicated_row_count
+        content["entity_deduplication_note"] = (
+            "Removed duplicate rows because the question requests qualifying entities, not source records."
         )
     return ToolExecutionResult(
         ok=True,
