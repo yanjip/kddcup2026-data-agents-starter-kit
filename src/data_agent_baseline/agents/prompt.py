@@ -170,14 +170,14 @@ TABULAR_PROMPT = """
 4. For counts and relationship tables, use DISTINCT or Python `set()` when duplicates are possible.
 5. Print row counts after each major filter so unexpected empty or huge result sets are caught before answering.
 6. Do not compute final aggregates from previews, samples, truncated tool output, or default-limited query results. Load/query the full source data.
-7. CRITICAL: When returning records as final answer, you MUST return ALL matching records, NOT just a sample or first few rows. ALWAYS collect and return the COMPLETE result set.
+7. CRITICAL: When returning records as final answer, return the complete result set at the requested output grain, not a preview. For Top-N/LIMIT, extrema, aggregation, or deduplication tasks, completeness means the final ranked/limited/aggregated result—not every pre-ranking source candidate.
 8. When using execute_python to query data, do NOT just print the first few rows. ALWAYS collect ALL results and ensure the complete set is returned in the answer.
 9. CRITICAL - Large result sets: If your result set has 50 rows or more, DO NOT try to pass all rows inline to `save_result_to_file` or `answer` — the LLM cannot generate hundreds of rows correctly. Instead:
    a. Use `execute_python` to query all data and save to a CSV file with a distinct name.
    b. Then call `answer` with `"path": "your_filename.csv"` to submit from the saved file.
    c. If a file with the same name already exists, the system automatically overwrites it with the new content. This ensures the latest version is always used.
    d. Example workflow: `execute_python` to write CSV → `answer` with `"path": "your_filename.csv"`.
-10. EXTREMELY IMPORTANT: Before calling `answer`, verify you have included ALL matching records. Check the total count of records and confirm you are returning every single one, not just a subset.
+10. EXTREMELY IMPORTANT: Before calling `answer`, verify the final row count against the task contract. Distinguish source/candidate count from final result count; an explicit Top-N must contain exactly N rows when at least N candidates exist.
 """.strip()
 
 
@@ -226,7 +226,7 @@ DOCUMENT_PROMPT = """
 9. **Check ALL document files:** When searching for a particular entity, check for any document file (md, pdf, txt) that might contain the data before settling for a different entity.
 10. **CRITICAL: Structured data extraction from narrative documents** — When a document contains data in narrative/prose form rather than tables:
    a. Use `read_pdf`/`read_doc` for a small preview to learn the structure, not to load the whole document into the conversation.
-   b. For PDFs, use `save_pdf_to_markdown` and then `execute_python` to scan the saved markdown or original PDF text programmatically.
+   b. For PDFs, use `save_pdf_to_markdown` and then `execute_python` to scan the saved markdown or original PDF text programmatically. Reuse the exact `output_filename` returned by `save_pdf_to_markdown`; never guess or rename it unless a tool call explicitly created the new file.
    c. If records are identified by stable markers such as record/entry/case/记录/档案/条目, call `extract_document_record_groups` before writing custom regex. Use its grouped records, day values, identifier numbers, and compact previews as the source-grain table scaffold. If you need aliases/names, inspect a few previews and pass explicit `candidate_alias_patterns` / `candidate_name_patterns` learned from this document.
    d. Extract ALL matching records, not just a few — systematically go through the document content.
    e. If the document has sections or paragraphs separated by blank lines, process each section independently by asking the LLM to find patterns.

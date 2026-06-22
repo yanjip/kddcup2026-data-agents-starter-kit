@@ -5,6 +5,7 @@ import io
 import shutil
 import multiprocessing
 import os
+import re
 import sys
 import tempfile
 import traceback
@@ -58,6 +59,24 @@ def _syntax_error_payload(exc: SyntaxError) -> dict[str, Any]:
 
 
 def _validate_python_syntax(code: str) -> dict[str, Any] | None:
+    truncated_placeholder = re.search(
+        r"(?im)^\s*(?:\.\.\.\s*)?\[(?:omitted|truncated)\b[^\]]*\](?:\s*\.\.\.)?\s*$",
+        code,
+    )
+    if truncated_placeholder is not None:
+        line_number = code.count("\n", 0, truncated_placeholder.start()) + 1
+        return {
+            "success": False,
+            "output": "",
+            "stderr": "",
+            "error": f"Generated Python code contains a truncation placeholder at line {line_number}.",
+            "error_type": "TruncatedCodeError",
+            "code_truncated": True,
+            "hint": (
+                "Rewrite a shorter, complete Python program. Do not execute text containing "
+                "'[omitted ...]' or '[truncated ...]' placeholders."
+            ),
+        }
     try:
         compile(code, "<execute_python>", "exec")
     except SyntaxError as exc:
@@ -136,6 +155,51 @@ def _snapshot_files(root: Path) -> dict[Path, tuple[int, int]]:
     return snapshot
 
 
+def _restore_previous_output_files(context_root: Path, output_dir: Path) -> list[Path]:
+    """Make artifacts from earlier Python calls readable by relative path.
+
+    Python-generated files are moved out of the immutable task context after each
+    call.  Copy them back for the duration of the next call so a multi-step
+    workflow can keep using the same relative path.  Existing context assets
+    always win and are never overwritten.
+    """
+    if output_dir == context_root or context_root in output_dir.parents:
+        return []
+
+    restored: list[Path] = []
+    if not output_dir.exists():
+        return restored
+
+    for source in output_dir.rglob("*"):
+        if not source.is_file():
+            continue
+        relative_path = source.relative_to(output_dir)
+        target = context_root / relative_path
+        if target.exists():
+            continue
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source, target)
+        restored.append(target)
+    return restored
+
+
+def _remove_restored_output_files(context_root: Path, restored: list[Path]) -> None:
+    for path in reversed(restored):
+        try:
+            if path.exists():
+                path.unlink()
+        except OSError:
+            continue
+
+        parent = path.parent
+        while parent != context_root:
+            try:
+                parent.rmdir()
+            except OSError:
+                break
+            parent = parent.parent
+
+
 def _move_generated_context_files(
     context_root: Path,
     output_dir: Path,
@@ -189,6 +253,10 @@ def _run_python_code(
         # 执行结束后会把新生成/修改的文件迁移到 output_dir，避免污染输入 context。
         resolved_context_root = Path(context_root).resolve()
         resolved_output_dir = Path(output_dir).resolve()
+        restored_files = _restore_previous_output_files(
+            resolved_context_root,
+            resolved_output_dir,
+        )
         before_files = _snapshot_files(resolved_context_root)
         os.chdir(resolved_context_root)
         with _capture_process_streams(resolved_stdout_path, resolved_stderr_path):
@@ -198,13 +266,42 @@ def _run_python_code(
             resolved_output_dir,
             before_files,
         )
-        queue.put({"success": True, "moved_generated_files": moved_files})
+        _remove_restored_output_files(resolved_context_root, restored_files)
+        queue.put(
+            {
+                "success": True,
+                "moved_generated_files": moved_files,
+                "restored_previous_output_files": [
+                    path.relative_to(resolved_context_root).as_posix()
+                    for path in restored_files
+                ],
+            }
+        )
     except BaseException as exc:  # noqa: BLE001
+        restored_files = locals().get("restored_files", [])
+        resolved_context_root = Path(context_root).resolve()
+        _remove_restored_output_files(resolved_context_root, restored_files)
+        available_output_files: list[str] = []
+        resolved_output_dir = Path(output_dir).resolve()
+        if isinstance(exc, FileNotFoundError) and resolved_output_dir.exists():
+            available_output_files = [
+                path.relative_to(resolved_output_dir).as_posix()
+                for path in resolved_output_dir.rglob("*")
+                if path.is_file()
+            ][:100]
         queue.put(
             {
                 "success": False,
                 "error": str(exc),
                 "traceback": traceback.format_exc(),
+                "available_output_files": available_output_files,
+                "hint": (
+                    "The requested relative path does not exist. Reuse an exact path from "
+                    "available_output_files or from the producing tool's output_path; do not "
+                    "invent a new filename."
+                    if isinstance(exc, FileNotFoundError)
+                    else None
+                ),
             }
         )
 

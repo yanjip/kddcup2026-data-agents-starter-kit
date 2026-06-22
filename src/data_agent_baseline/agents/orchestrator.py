@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from data_agent_baseline.agents.context_compression import build_messages_with_compressed_steps
+from data_agent_baseline.agents.answer_review import AnswerReview
 from data_agent_baseline.agents.model import ModelAdapter, ModelMessage
 from data_agent_baseline.agents.parser import parse_model_step
 from data_agent_baseline.agents.prompt import (
@@ -39,6 +40,7 @@ class OrchestratorAgentConfig:
     max_main_steps: int
     max_subagent_steps: int
     max_subagents: int
+    answer_verification_max_steps: int = 5
 
 
 @dataclass(frozen=True, slots=True)
@@ -122,6 +124,33 @@ class OrchestratorAgent:
         self._consecutive_errors: list[dict[str, Any]] = []  # 连续错误追踪
         self._repeat_action_counts: dict[str, int] = {}
         self._pending_runtime_hints: list[str] = []
+        self._answer_review = AnswerReview(max_checks=1)
+        self._answer_reviewed = False
+        self._verification_active = False
+        self._verification_tool_checks = 0
+        self._verification_turns = 0
+        self._valid_answer_attempts = 0
+        self._candidate_answer: AnswerTable | None = None
+
+    async def _review_answer(
+        self,
+        task: PublicTask,
+        answer: dict[str, Any],
+        evidence: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        messages = [
+            ModelMessage(role="system", content="You are a concise answer verifier."),
+            ModelMessage(role="user", content=self._answer_review.prompt(task.question, answer, evidence)),
+        ]
+        try:
+            raw = await self.model.complete(messages, task.context_dir)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Candidate answer review unavailable: %s", exc)
+            return self._answer_review.unavailable(str(exc))
+        return self._answer_review.parse(raw)
+
+    def _answer_review_evidence(self) -> list[dict[str, Any]]:
+        return self._build_answer_validation_context().get("recent_observations", [])
 
     def _combined_steps(self) -> list[OrchestratorStepRecord]:
         all_steps: list[OrchestratorStepRecord] = list(self._state.steps)
@@ -699,14 +728,11 @@ Use the information above from the video to help answer the question.
                 processed_results.append(result)
                 self._subagent_results[subagent_name] = result
                 logger.info(f"Subagent {subagent_name} completed: success={result.success}, is_partial={result.is_partial}")
-                
-                # 检查子 agent 是否有有效的 answer，并且不是部分结果（部分结果不应该作为最终候选答案）
-                if result.success and not result.is_partial and hasattr(result, 'result') and result.result:
-                    result_obj = result.result
-                    if hasattr(result_obj, 'columns') and hasattr(result_obj, 'rows'):
-                        if self._state.answer is None:
-                            logger.info(f"Using answer from subagent {subagent_name} as candidate final answer")
-                            self._state.answer = result_obj
+
+                # A SubAgent answers its delegated question, which may only be
+                # source discovery or an audit.  Keep that table as evidence for
+                # the orchestrator; only a terminal main-agent `answer` call may
+                # mutate the run's final answer.
 
         return processed_results
 
@@ -825,6 +851,12 @@ Use the information above from the video to help answer the question.
         self._subagent_results = {}
         self._repeat_action_counts = {}
         self._pending_runtime_hints = []
+        self._answer_reviewed = False
+        self._verification_active = False
+        self._verification_tool_checks = 0
+        self._verification_turns = 0
+        self._valid_answer_attempts = 0
+        self._candidate_answer = None
         fork_subagent_used = False
         fork_reminder_count = 0
 
@@ -870,7 +902,24 @@ Use the information above from the video to help answer the question.
             current_step_index += 1
 
         # 从 current_step_index 开始后续步骤
-        for step_index in range(current_step_index, self.config.max_main_steps + 1):
+        # Verification turns are a separate, bounded tail budget. They are only
+        # usable after the first valid candidate answer, so normal solving cannot
+        # silently consume more than max_main_steps.
+        last_possible_step = (
+            self.config.max_main_steps
+            + self.config.answer_verification_max_steps
+            + (1 if self.config.answer_verification_max_steps > 0 else 0)
+        )
+        for step_index in range(current_step_index, last_possible_step + 1):
+            if step_index > self.config.max_main_steps and not self._verification_active:
+                break
+            if self._verification_active:
+                # Keep one final submission turn after the bounded review/check
+                # budget. Without it, a blocked extra check could consume the last
+                # slot and prevent the model from returning the corrected answer.
+                if self._verification_turns > self.config.answer_verification_max_steps:
+                    break
+                self._verification_turns += 1
             if self._pending_subagent_requests:
                 logger.info(
                     "Executing %d pending subagents before the main agent continues",
@@ -884,7 +933,14 @@ Use the information above from the video to help answer the question.
                 continue
 
             # Add urgency reminder when approaching max steps (last 8 steps)
-            remaining_steps = self.config.max_main_steps - step_index + 1
+            if self._verification_active:
+                verification_used = max(0, step_index - self.config.max_main_steps - 1)
+                remaining_steps = max(
+                    1,
+                    self.config.answer_verification_max_steps - verification_used,
+                )
+            else:
+                remaining_steps = self.config.max_main_steps - step_index + 1
             if remaining_steps <= 8:
                 candidate_hint = ""
                 has_candidate_output = self._has_recent_candidate_output()
@@ -960,6 +1016,54 @@ Use the information above from the video to help answer the question.
 
             try:
                 model_step = parse_model_step(raw_response)
+
+                if self._verification_active and model_step.action == "fork_subagent":
+                    self._record_step(
+                        OrchestratorStepRecord(
+                            step_index=step_index,
+                            thought=model_step.thought,
+                            action=model_step.action,
+                            action_input=model_step.action_input,
+                            raw_response=raw_response,
+                            observation={
+                                "ok": False,
+                                "tool": "fork_subagent",
+                                "content": {
+                                    "status": "blocked",
+                                    "reason": "verification_must_be_bounded",
+                                    "message": "Do not delegate during the one-shot answer check; submit the answer.",
+                                },
+                            },
+                            ok=False,
+                        )
+                    )
+                    continue
+
+                if (
+                    self._verification_active
+                    and model_step.action == "query_video"
+                    and self._verification_tool_checks >= 1
+                ):
+                    self._record_step(
+                        OrchestratorStepRecord(
+                            step_index=step_index,
+                            thought=model_step.thought,
+                            action=model_step.action,
+                            action_input=model_step.action_input,
+                            raw_response=raw_response,
+                            observation={
+                                "ok": False,
+                                "tool": "query_video",
+                                "content": {
+                                    "status": "blocked",
+                                    "reason": "verification_check_budget_exhausted",
+                                    "message": "The single verification check was already used; submit the answer.",
+                                },
+                            },
+                            ok=False,
+                        )
+                    )
+                    continue
 
                 # Handle fork_subagent action internally (not through tool registry)
                 if model_step.action == "fork_subagent":
@@ -1071,6 +1175,8 @@ Use the information above from the video to help answer the question.
                         ok=observation.get("ok", False),
                     )
                     self._record_step(step_record)
+                    if self._verification_active and observation.get("ok", False):
+                        self._verification_tool_checks += 1
                     continue
 
                 # Runtime enforcement: hard/extreme tasks MUST use fork_subagent (最多提醒1次)
@@ -1175,6 +1281,39 @@ Use the information above from the video to help answer the question.
                 if model_step.action == "answer":
                     tool_action_input[ANSWER_VALIDATION_CONTEXT_KEY] = self._build_answer_validation_context()
 
+                # One-shot means one *executed* verification check. Further tool
+                # calls are surfaced as blocked observations and do not touch data.
+                if (
+                    self._verification_active
+                    and model_step.action != "answer"
+                    and model_step.action != "fork_subagent"
+                    and self._verification_tool_checks >= 1
+                ):
+                    observation = {
+                        "ok": False,
+                        "tool": model_step.action,
+                        "content": {
+                            "status": "blocked",
+                            "reason": "verification_check_budget_exhausted",
+                            "message": "The single answer-verification tool check was already used. Submit the corrected or confirmed answer now.",
+                        },
+                    }
+                    self._record_step(
+                        OrchestratorStepRecord(
+                            step_index=step_index,
+                            thought=model_step.thought,
+                            action=model_step.action,
+                            action_input=model_step.action_input,
+                            raw_response=raw_response,
+                            observation=observation,
+                            ok=False,
+                        )
+                    )
+                    self._pending_runtime_hints.append(
+                        "ANSWER VERIFICATION BUDGET EXHAUSTED: do not call another tool; submit `answer` now."
+                    )
+                    continue
+
                 self._record_repeated_action(model_step.action, model_step.action_input)
                 tool_result = self.tools.execute(task, model_step.action, tool_action_input)
                 observation = {
@@ -1182,6 +1321,57 @@ Use the information above from the video to help answer the question.
                     "tool": model_step.action,
                     "content": tool_result.content,
                 }
+
+                # The first structurally valid terminal answer becomes a candidate.
+                # Review happens exactly once; it never recursively reviews the
+                # corrected answer. A zero budget keeps legacy immediate-submit behavior.
+                if tool_result.is_terminal:
+                    self._valid_answer_attempts += 1
+                    if (
+                        self.config.answer_verification_max_steps > 0
+                        and not self._answer_reviewed
+                    ):
+                        self._candidate_answer = tool_result.answer
+                        candidate = (
+                            tool_result.answer.to_dict()
+                            if tool_result.answer is not None
+                            else {"columns": [], "rows": []}
+                        )
+                        verification = await self._review_answer(
+                            task,
+                            candidate,
+                            self._answer_review_evidence(),
+                        )
+                        self._answer_reviewed = True
+                        self._verification_active = True
+                        self._repeat_action_counts = {}
+                        self._record_step(
+                            OrchestratorStepRecord(
+                                step_index=step_index,
+                                thought="[RUNTIME] Review the first valid answer candidate once.",
+                                action="answer_check",
+                                action_input={"candidate": candidate},
+                                raw_response=json.dumps(verification, ensure_ascii=False),
+                                observation={
+                                    "ok": verification["verdict"] != "unavailable",
+                                    "tool": "answer_check",
+                                    "content": {
+                                        **verification,
+                                        "valid_answer_attempt": self._valid_answer_attempts,
+                                        "max_tool_checks": 1,
+                                    },
+                                },
+                                ok=verification["verdict"] != "unavailable",
+                            )
+                        )
+                        check = verification["checks"][0] if verification["checks"] else None
+                        self._pending_runtime_hints.append(
+                            "ONE-SHOT ANSWER VERIFICATION: The candidate has been reviewed once. "
+                            + (f"Run at most this one cheap check: {json.dumps(check, ensure_ascii=False)}. " if check else "No tool check is required. ")
+                            + f"Insight: {verification['insight']} Feedback: {verification['feedback']} "
+                            "Then submit `answer`; the next answer will terminate without another review."
+                        )
+                        continue
 
                 step_record = OrchestratorStepRecord(
                     step_index=step_index,
@@ -1194,6 +1384,7 @@ Use the information above from the video to help answer the question.
                 )
                 if tool_result.is_terminal:
                     self._state.answer = tool_result.answer
+                    self._verification_active = False
                 self._record_step(step_record)
 
                 # 工具执行成功（非 __error__），重置连续错误计数器
@@ -1211,6 +1402,13 @@ Use the information above from the video to help answer the question.
                             "because its columns do not match the metric columns required by the question. "
                             "Return the exact source-grain wide table with the expected columns; do not "
                             "submit a long `Industry, Value` table, do not add context columns, and do not aggregate."
+                        )
+                    elif reason == "answer_row_count_does_not_match_requested_top_n":
+                        self._pending_runtime_hints.append(
+                            "\n\nFINAL ANSWER TOP-N GUARD: The requested result is ranked and truncated. "
+                            "Return exactly the row count reported by the guard after applying the "
+                            "required sort and limit. Do not return every pre-ranking candidate, and "
+                            "do not repeat an unchanged blocked answer."
                         )
                     else:
                         self._pending_runtime_hints.append(
@@ -1236,6 +1434,9 @@ Use the information above from the video to help answer the question.
 
                 if tool_result.is_terminal:
                     break
+
+                if self._verification_active and tool_result.ok:
+                    self._verification_tool_checks += 1
 
             except Exception as exc:
                 # ---- 错误重试熔断机制 ----
@@ -1291,8 +1492,9 @@ Use the information above from the video to help answer the question.
                     )
                     self._pending_runtime_hints.append(force_switch_hint)
 
-                # 连续 4+ 次不同错误 → 可能是系统性问题，建议提交
-                if consecutive_total >= 4 and same_error_count < 2:
+                # 连续 4+ 次错误说明可能存在系统性问题。相同错误也必须
+                # 进入总量熔断，否则会在每一步重复同一个解析失败直到耗尽预算。
+                if consecutive_total >= 4:
                     give_up_hint = (
                         f"\n\n⚠️ WARNING: You have encountered {consecutive_total} consecutive errors. "
                         f"The current approach may be fundamentally flawed. "
@@ -1305,8 +1507,15 @@ Use the information above from the video to help answer the question.
                     self._pending_runtime_hints.append(give_up_hint)
 
         if self._state.answer is None and self._state.failure_reason is None:
-            self._state.failure_reason = "Orchestrator did not submit an answer within max_steps."
-            self._write_trace_snapshot()
+            if self._candidate_answer is not None:
+                # A review is advisory and must not turn a valid answer into an
+                # empty result merely because the model failed to resubmit in time.
+                self._state.answer = self._candidate_answer
+                self._verification_active = False
+                self._write_trace_snapshot()
+            else:
+                self._state.failure_reason = "Orchestrator did not submit an answer within max_steps."
+                self._write_trace_snapshot()
 
         return OrchestratorRunResult(
             task_id=task.task_id,

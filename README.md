@@ -90,6 +90,7 @@ agent:
   api_key: YOUR_API_KEY
   max_steps: 16
   temperature: 0.0
+  answer_verification_max_steps: 5
 
 run:
   output_dir: artifacts/runs
@@ -108,6 +109,7 @@ Config fields:
 | `agent.api_key` | API key, read directly from the config file. |
 | `agent.max_steps` | Maximum ReAct steps per task. |
 | `agent.temperature` | Sampling temperature. |
+| `agent.answer_verification_max_steps` | Bounded turns after the first valid candidate answer. The candidate is reviewed once and at most one verification tool call is executed. Set to `0` to disable. |
 | `run.output_dir` | Output directory for run artifacts. |
 | `run.run_id` | Optional run directory name. Defaults to a UTC timestamp if omitted. Must be a single directory name; existing run directories are rejected. |
 | `run.max_workers` | Parallel worker count for `run-benchmark`. |

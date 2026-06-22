@@ -10,6 +10,7 @@ from typing import Any, Callable
 from data_agent_baseline.benchmark.schema import AnswerTable, PublicTask
 from data_agent_baseline.tools.filesystem import (
     list_context_tree,
+    parse_pdf_to_markdown,
     read_csv_preview,
     read_doc_preview,
     read_json_preview,
@@ -51,6 +52,9 @@ CONTEXT_ONLY_ANSWER_COLUMNS = {
 }
 
 ANSWER_VALIDATION_CONTEXT_KEY = "__validation_context"
+ANSWER_EXPECTED_FINAL_ROWS_KEY = "__expected_final_rows"
+ANSWER_KEEP_COLUMNS_KEY = "__keep_columns"
+ANSWER_REQUIRES_SCALAR_KEY = "__requires_scalar"
 
 # Context columns often use terse English schema names while questions are written
 # in another language.  Literal substring matching alone is therefore not enough
@@ -171,21 +175,307 @@ def _extract_document_candidates_from_patterns(text: str, patterns: list[str]) -
     return _dedupe_preserve_order(candidates)
 
 
+# Chinese numeric unit multipliers
+_CHINESE_UNIT_MULTIPLIERS: dict[str, float] = {
+    "亿": 1e8,
+    "万": 1e4,
+    "元": 1,
+    "元人民币": 1,
+}
+
+# English numeric unit multipliers
+_ENGLISH_UNIT_MULTIPLIERS: dict[str, float] = {
+    "million": 1_000_000,
+    "billion": 1_000_000_000,
+    "thousand": 1_000,
+    "trillion": 1_000_000_000_000,
+}
+
+# Combined: check Chinese units first (longer strings first), then English
+_ALL_UNIT_MULTIPLIERS: list[tuple[str, float]] = sorted(
+    list(_CHINESE_UNIT_MULTIPLIERS.items()) + list(_ENGLISH_UNIT_MULTIPLIERS.items()),
+    key=lambda x: -len(x[0]),
+)
+
+# Number pattern with optional negative sign
+_NUM_PATTERN = r"(-?\d[\d,]*(?:\.\d+)?)"
+
+# Unit characters used in the clause-local greedy scan (Phase 1.5) which
+# finds the LAST number+unit pair in the same clause as a keyword match.
+_CLAUSE_UNIT_CHARS = ["million", "billion", "thousand", "trillion", "亿", "万", "元", "%"]
+
+# Common units that may appear between a number and a keyword in Chinese financial text
+_CHINESE_OPTIONAL_UNITS = r"(?:亿|万|元|股|笔|份|%)?"
+
+
+def _build_value_extraction_patterns(
+    keywords: list[str],
+) -> list[re.Pattern]:
+    """Build regex patterns to extract numeric values near given keywords.
+
+    Returns keyword-anchored patterns only (patterns 1-3). These must match
+    near the keyword to be valid — see ``_build_generic_unit_patterns`` for
+    the accompanying unit-only fallback patterns.
+    """
+    patterns: list[re.Pattern] = []
+    for keyword in keywords:
+        kw_escaped = re.escape(keyword)
+
+        # Pattern 1A: NUMBER [optional-unit] KEYWORD
+        patterns.append(
+            re.compile(
+                rf"{_NUM_PATTERN}\s*"
+                rf"(?:(?!{kw_escaped})(?:亿|万|元|股|笔|份|%))?\s*"
+                rf"{kw_escaped}",
+                re.IGNORECASE,
+            )
+        )
+
+        # Pattern 1B: NUMBER + whitespace + KEYWORD (direct match)
+        patterns.append(
+            re.compile(
+                rf"{_NUM_PATTERN}\s+{kw_escaped}",
+                re.IGNORECASE,
+            )
+        )
+
+        # Pattern 2: KEYWORD … NUMBER (non-greedy, stops at digits, periods, and Chinese periods)
+        # Stops at English periods too (``[^。.\d]``) to avoid matching across
+        # sentence boundaries, e.g. ``DomesticLoans is unavailable. NetAssets were 7.39…``
+        # must NOT capture ``7.39`` as a DomesticLoans value.
+        patterns.append(
+            re.compile(
+                rf"{kw_escaped}[^。.\d]*?{_NUM_PATTERN}",
+                re.IGNORECASE,
+            )
+        )
+
+    return patterns
+
+
+def _build_generic_unit_patterns() -> list[re.Pattern]:
+    """Build patterns that match NUMBER + known unit (Chinese or English).
+
+    These are used as a FALLBACK in ``_extract_value_from_text``: they are
+    only consulted when at least one keyword-anchored pattern has already
+    matched within the same record text, preventing false positives from
+    unrelated values.
+    """
+    patterns: list[re.Pattern] = []
+    for unit_suffix in ["亿", "万", "元", "股", "笔", "%", "million", "billion", "thousand", "trillion"]:
+        patterns.append(
+            re.compile(
+                rf"{_NUM_PATTERN}\s*{re.escape(unit_suffix)}",
+                re.IGNORECASE,
+            )
+        )
+    return patterns
+
+
+def _extract_value_from_text(
+    text: str,
+    keyword_patterns: list[re.Pattern],
+    generic_patterns: list[re.Pattern] | None = None,
+    select: str = "last",
+    keywords: list[str] | None = None,
+    all_keywords: list[str] | None = None,
+) -> tuple[float | int | None, str | None]:
+    """Extract a numeric value from text using a three-phase pattern approach.
+
+    Phase 1 — Keyword-anchored patterns only:
+      Try ``keyword_patterns`` (must match near one of the specified keywords).
+      If no keyword-anchored matches are found the extraction aborts with
+      ``(None, None)`` — this prevents unrelated number+unit pairs (e.g.
+      ``NetAssets``) from being picked up as the target field's value.
+
+    Phase 1.5 — Clause-local greedy scan (only when ``keywords`` is given):
+      For each keyword occurrence, find its clause (delimited by ``。``) and
+      scan for all ``NUMBER + UNIT`` pairs.  This picks up the *last*
+      number+unit pair within the same clause — handling cases like
+      ``"was initially 10.5 million, then adjusted to … 10.66532 million"``
+      without the backtracking problem of a pure greedy regex.
+
+      When ``all_keywords`` is provided, the clause is further bounded by
+      the nearest occurrence of any *other* keyword (from a different
+      value_spec) to prevent cross-field contamination — e.g. extracting
+      ``5.47亿`` (净利润) instead of ``16.56亿`` (利润总额) from the same
+      clause.
+
+    Phase 2 — Generic unit-only patterns (if Phase 1 yielded any matches):
+      Apply ``generic_patterns`` to also capture number+unit pairs that are
+      not directly adjacent to the keyword (e.g. English ``million`` units
+      separated from the keyword by intervening text).  All matches from all
+      phases are merged and ``select`` is applied.
+
+    Handles Chinese numeric units (亿=1e8, 万=1e4) and English numeric units
+    (million=1e6, billion=1e9, thousand=1e3).
+
+    Args:
+        text: The text to search in.
+        keyword_patterns: Patterns anchored to the field's keywords.
+        generic_patterns: Optional broader number+unit patterns used as
+            fallback when keyword matches exist.
+        select: ``"first"`` or ``"last"`` — which match to use.
+        keywords: Optional list of original keyword strings used for
+            clause-local greedy scanning (Phase 1.5).
+        all_keywords: Optional list of ALL keywords from ALL value_specs,
+            used to bound the clause scan and prevent cross-field contamination.
+
+    Returns:
+        A tuple of (numeric_value, raw_text) where numeric_value is the
+        extracted value (with unit conversion applied), or ``(None, None)``
+        if no keyword-anchored match was found.
+    """
+    all_matches: list[tuple[float | int, str]] = []
+
+    # Phase 1: keyword-anchored patterns
+    for pattern in keyword_patterns:
+        _collect_matches(text, pattern, all_matches)
+
+    if not all_matches:
+        return None, None
+
+    # Phase 2: generic patterns (used as fallback when keyword already matched)
+    if generic_patterns:
+        for pattern in generic_patterns:
+            _collect_matches(text, pattern, all_matches)
+
+    # Phase 1.5: clause-local greedy scan for LAST number+unit pair in clause
+    # Runs AFTER Phase 2 so its results (which are confined to the keyword's
+    # clause) override any broader generic matches from other clauses.
+    #
+    # The clause is delimited by Chinese period (。).  Within the clause we
+    # further split at Chinese comma (，) to prevent cross-field contamination
+    # (e.g.  "利润总额达到了 16.56亿元的规模，其净利润也超过了 5.47亿元"
+    # must not pick up 5.47亿 which belongs to a different field).  Only
+    # sub-clauses containing the keyword are scanned.
+    if keywords and select == "last":
+        text_lower = text.lower()
+        for kw in keywords:
+            kw_lower = kw.lower()
+            idx = 0
+            while True:
+                idx = text_lower.find(kw_lower, idx)
+                if idx == -1:
+                    break
+                # Clause is delimited by Chinese period (。)
+                clause_end = text.find("。", idx)
+                if clause_end == -1:
+                    clause_end = len(text)
+                clause = text[idx:clause_end]
+
+                # Split clause at Chinese commas (，) to keep scan within the
+                # same field context.  Only scan sub-clauses containing the
+                # keyword to prevent cross-field contamination.
+                sub_clauses = clause.split("，")
+                for sub in sub_clauses:
+                    if kw_lower in sub.lower():
+                        for unit_char in _CLAUSE_UNIT_CHARS:
+                            unit_pat = re.compile(
+                                rf"{_NUM_PATTERN}\s*{re.escape(unit_char)}",
+                                re.IGNORECASE,
+                            )
+                            _collect_matches(sub, unit_pat, all_matches)
+
+                idx += 1
+
+    selected = all_matches[-1] if select == "last" else all_matches[0]
+    return selected[0], selected[1]
+
+
+def _collect_matches(
+    text: str,
+    pattern: re.Pattern,
+    matches: list[tuple[float | int, str]],
+) -> None:
+    """Find all matches of ``pattern`` in ``text``, apply unit conversion,
+    and append ``(numeric_value, raw_text)`` tuples to ``matches``."""
+    for match in pattern.finditer(text):
+        try:
+            raw_num = match.group(1).replace(",", "")
+            if "." in raw_num:
+                value = float(raw_num)
+            else:
+                value = int(raw_num)
+
+            num_end = match.start(1) + len(match.group(1))
+            suffix = text[num_end:match.end(0)].strip()
+            if not suffix and match.end(0) < len(text):
+                suffix = text[match.end(0):match.end(0) + 20].split()[0] if text[match.end(0):].strip() else ""
+
+            # Check for unit multipliers in suffix or remaining match text
+            full_match_text = match.group(0)
+            match_num_start = full_match_text.find(match.group(1))
+            match_suffix = full_match_text[match_num_start + len(match.group(1)):].strip()
+
+            # Check for unit multipliers — first try match_suffix (within match),
+            # then fall back to outer suffix (text after match, up to 20 chars).
+            unit_found = False
+            for unit, multiplier in _ALL_UNIT_MULTIPLIERS:
+                if match_suffix.startswith(unit):
+                    value = float(value) * multiplier
+                    unit_found = True
+                    break
+            if not unit_found and suffix:
+                for unit, multiplier in _ALL_UNIT_MULTIPLIERS:
+                    if suffix.startswith(unit):
+                        value = float(value) * multiplier
+                        break
+
+            matches.append((value, match.group(1).strip() + match_suffix))
+        except (ValueError, IndexError):
+            continue
+
+
 def _extract_document_record_groups(task: PublicTask, action_input: dict[str, Any]) -> ToolExecutionResult:
-    path = str(action_input["path"])
+    # Keep the public contract tolerant of the two conventional file argument
+    # names.  Subagents commonly use ``file_path`` after inspecting other file
+    # tools; a harmless naming mismatch must not abort a whole extraction run.
+    path_value = action_input.get("path") or action_input.get("file_path")
+    if not path_value:
+        return ToolExecutionResult(
+            ok=False,
+            content={
+                "success": False,
+                "error": "Missing document path. Provide 'path' (or the compatible alias 'file_path').",
+            },
+        )
+    path = str(path_value)
     document_path = resolve_context_path(task, path)
-    text = document_path.read_text(encoding="utf-8", errors="replace")
+
+    # For PDF files, parse to markdown first; otherwise read as text
+    if path.lower().endswith(".pdf"):
+        text = parse_pdf_to_markdown(document_path)
+    else:
+        text = document_path.read_text(encoding="utf-8", errors="replace")
+
+    # Support optional section isolation
+    section_pattern = action_input.get("section_pattern")
+    if section_pattern:
+        try:
+            section_re = re.compile(section_pattern, re.DOTALL)
+            section_match = section_re.search(text)
+            if section_match:
+                text = section_match.group(1) if section_match.groups() else section_match.group(0)
+        except re.error:
+            pass
+
+    # Normalize single newlines within paragraphs (for soft-wrapped keywords)
+    # Single newlines (not blank-line separators) are removed so that keywords
+    # like "交易笔数" split across lines as "交\n易笔数" are still matched.
+    text = re.sub(r"(?<!\n)\n(?!\n)", "", text)
 
     record_pattern = str(
         action_input.get("record_pattern")
         or (
             r"(?:"
-            r"record|entry|case|"
-            r"registered\s+(?:as|under)|identified\s+as|"
-            r"(?:strategic\s+)?(?:unit|asset|portfolio\s+asset)\s+identified\s+as|"
-            r"\b(?:unit|asset)\s+(?=\d)|"
-            r"strategic\s+unit\s+registered\s+as|"
-            r"记录|档案|条目"
+            r'record|entry|case|'
+            r'registered\s+(?:as|under)|identified\s+as|'
+            r'(?:strategic\s+)?(?:unit|asset|portfolio\s+asset)\s+identified\s+as|'
+            r'\b(?:unit|asset)\s+(?=\d)|'
+            r'strategic\s+unit\s+registered\s+as|'
+            r'tracking\s+code|'
+            r'记录|档案|条目'
             r")\s*([A-Za-z0-9_-]+)"
         )
     )
@@ -200,11 +490,35 @@ def _extract_document_record_groups(task: PublicTask, action_input: dict[str, An
     paragraphs = [part.strip() for part in re.split(r"\n\s*\n+", text) if part.strip()]
     grouped: dict[str, list[str]] = {}
     for paragraph in paragraphs:
-        match = record_re.search(paragraph)
-        if not match:
+        # Find ALL record marker matches in the paragraph to support
+        # multiple records separated by single newlines (not blank lines).
+        all_matches = list(record_re.finditer(paragraph))
+        if not all_matches:
             continue
-        record_id = str(next((group for group in match.groups() if group), match.group(0))).strip()
-        grouped.setdefault(record_id, []).append(paragraph)
+
+        if len(all_matches) == 1:
+            # Single match: assign the whole paragraph to this record (legacy path)
+            match = all_matches[0]
+            record_id = str(
+                next((group for group in match.groups() if group), match.group(0))
+            ).strip()
+            grouped.setdefault(record_id, []).append(paragraph)
+        else:
+            # Multiple matches: split the paragraph at match boundaries
+            for i, match in enumerate(all_matches):
+                record_id = str(
+                    next((group for group in match.groups() if group), match.group(0))
+                ).strip()
+                # Sub-paragraph: from this match start to the next match start (or end of text)
+                sub_start = match.start()
+                sub_end = (
+                    all_matches[i + 1].start()
+                    if i + 1 < len(all_matches)
+                    else len(paragraph)
+                )
+                sub_text = paragraph[sub_start:sub_end].strip()
+                if sub_text:
+                    grouped.setdefault(record_id, []).append(sub_text)
 
     day_threshold_raw = action_input.get("day_threshold")
     day_threshold = int(day_threshold_raw) if day_threshold_raw not in (None, "") else None
@@ -214,6 +528,120 @@ def _extract_document_record_groups(task: PublicTask, action_input: dict[str, An
     include_text = bool(action_input.get("include_text", False))
     candidate_alias_patterns = _coerce_pattern_list(action_input.get("candidate_alias_patterns"))
     candidate_name_patterns = _coerce_pattern_list(action_input.get("candidate_name_patterns"))
+
+    # Parse filter_by_value_threshold and sort parameters
+    filter_by_value_threshold = bool(action_input.get("filter_by_value_threshold", False))
+    sort_by_value = action_input.get("sort_by_value")
+    sort_direction = action_input.get("sort_direction", "asc")
+
+    # Validate candidate_alias_patterns have capture groups
+    for pattern in candidate_alias_patterns + candidate_name_patterns:
+        try:
+            test_re = re.compile(pattern)
+            if test_re.groups == 0:
+                return ToolExecutionResult(
+                    ok=False,
+                    content={
+                        "success": False,
+                        "error": f"Pattern '{pattern}' has no capture group. Add parentheses to capture the candidate value."
+                    },
+                )
+        except re.error:
+            pass
+
+    # Parse value_specs
+    value_specs_raw = action_input.get("value_specs")
+    value_specs: list[dict[str, Any]] = []
+    unit_multipliers_map = dict(_ALL_UNIT_MULTIPLIERS)
+    if isinstance(value_specs_raw, list):
+        for spec in value_specs_raw:
+            if isinstance(spec, dict) and "name" in spec and "keywords" in spec:
+                keywords = spec["keywords"]
+                if isinstance(keywords, list) and keywords:
+                    spec_name = str(spec["name"])
+                    spec_select = str(spec.get("select", "last"))
+                    spec_patterns = _build_value_extraction_patterns(keywords)
+
+                    # Apply threshold_unit multiplier to threshold
+                    threshold = spec.get("threshold")
+                    threshold_unit = spec.get("threshold_unit")
+                    if threshold is not None and threshold_unit:
+                        threshold = float(threshold)
+                        # Sort unit keys by length descending to match longest prefix first
+                        sorted_units = sorted(
+                            unit_multipliers_map.items(),
+                            key=lambda x: -len(x[0]),
+                        )
+                        for unit_key, unit_mult in sorted_units:
+                            if str(threshold_unit).startswith(unit_key):
+                                threshold = threshold * unit_mult
+                                break
+
+                    value_specs.append({
+                        "name": spec_name,
+                        "keywords": keywords,
+                        "select": spec_select,
+                        "patterns": spec_patterns,
+                        "threshold": threshold,
+                        "comparison": spec.get("comparison", ">"),
+                    })
+
+    # Reject value_specs that use old-style "pattern" field instead of "keywords"
+    if isinstance(value_specs_raw, list) and value_specs_raw and not value_specs:
+        # All provided specs lacked valid "keywords" — likely using old "pattern" field
+        return ToolExecutionResult(
+            ok=False,
+            content={
+                "success": False,
+                "error": "no usable numeric value specs provided: value_specs must contain 'name' and 'keywords' fields. "
+                         "The old 'pattern' field is no longer supported."
+            },
+        )
+
+    # Validate custom record_pattern coverage vs default
+    supplied_record_pattern = action_input.get("record_pattern")
+    if supplied_record_pattern:
+        default_pattern = (
+            r"(?:"
+            r'record|entry|case|'
+            r'registered\s+(?:as|under)|identified\s+as|'
+            r'(?:strategic\s+)?(?:unit|asset|portfolio\s+asset)\s+identified\s+as|'
+            r'\b(?:unit|asset)\s+(?=\d)|'
+            r'strategic\s+unit\s+registered\s+as|'
+            r'tracking\s+code|'
+            r'记录|档案|条目'
+            r")\s*([A-Za-z0-9_-]+)"
+        )
+        try:
+            default_re = re.compile(default_pattern, re.IGNORECASE)
+            supplied_re = re.compile(supplied_record_pattern, re.IGNORECASE)
+            default_count = sum(1 for _ in default_re.finditer(text))
+            supplied_count = sum(1 for _ in supplied_re.finditer(text))
+            if default_count > 0 and supplied_count < default_count:
+                return ToolExecutionResult(
+                    ok=False,
+                    content={
+                        "success": False,
+                        "error": f"Custom record_pattern matches fewer records ({supplied_count}) "
+                                 f"than the default pattern ({default_count}). "
+                                 f"Please adjust your pattern to cover all record markers.",
+                        "record_count_with_supplied_pattern": supplied_count,
+                        "record_count_with_default_pattern": default_count,
+                    },
+                )
+        except re.error:
+            pass
+
+    # Reject zero records
+    if not grouped:
+        return ToolExecutionResult(
+            ok=False,
+            content={
+                "success": False,
+                "error": f"The document matched no records with the current pattern. "
+                         f"Please adjust the record_pattern to match the document's structure.",
+            },
+        )
 
     records: list[dict[str, Any]] = []
     for record_id, parts in grouped.items():
@@ -237,7 +665,31 @@ def _extract_document_record_groups(task: PublicTask, action_input: dict[str, An
             and max_day_value is not None
             and max_day_value > day_threshold
         )
-        record = {
+
+        # Extract dates from grouped text (ISO format dates)
+        date_matches = re.findall(r"(\d{4}-\d{1,2}-\d{1,2})", grouped_text)
+        record_dates = _dedupe_preserve_order(date_matches)
+
+        # Extract values for each value_spec
+        all_keywords_for_record = [k for s in value_specs for k in s["keywords"]]
+        extracted_values: dict[str, dict[str, Any]] = {}
+        for spec in value_specs:
+            spec_name = spec["name"]
+            value, raw = _extract_value_from_text(
+                grouped_text,
+                keyword_patterns=spec["patterns"],
+                generic_patterns=_build_generic_unit_patterns(),
+                select=spec["select"],
+                keywords=spec["keywords"],
+                all_keywords=all_keywords_for_record,
+            )
+            extracted_values[spec_name] = {
+                "value": value,
+                "raw": raw if raw is not None else str(value) if value is not None else None,
+                "keyword": spec["keywords"][0] if value is not None else None,
+            }
+
+        record: dict[str, Any] = {
             "record_id": record_id,
             "paragraph_count": len(parts),
             "day_values": day_values,
@@ -248,7 +700,33 @@ def _extract_document_record_groups(task: PublicTask, action_input: dict[str, An
             "identifier_numbers": identifier_numbers,
             "candidate_join_values": candidate_join_values[:30],
             "text_preview": grouped_text[:text_chars],
+            "dates": record_dates,
         }
+        if value_specs:
+            record["extracted_values"] = extracted_values
+
+            # Check value thresholds
+            passes_threshold = True
+            for spec in value_specs:
+                spec_name = spec["name"]
+                threshold = spec["threshold"]
+                comparison = spec.get("comparison", ">")
+                spec_value = extracted_values.get(spec_name, {}).get("value")
+                if threshold is not None and spec_value is not None:
+                    if comparison == ">":
+                        passes_threshold = passes_threshold and (spec_value > threshold)
+                    elif comparison == ">=":
+                        passes_threshold = passes_threshold and (spec_value >= threshold)
+                    elif comparison == "<":
+                        passes_threshold = passes_threshold and (spec_value < threshold)
+                    elif comparison == "<=":
+                        passes_threshold = passes_threshold and (spec_value <= threshold)
+                    elif comparison == "==":
+                        passes_threshold = passes_threshold and (spec_value == threshold)
+                    elif comparison == "!=":
+                        passes_threshold = passes_threshold and (spec_value != threshold)
+            record["over_value_threshold"] = passes_threshold
+
         if include_text:
             record["text"] = grouped_text
         records.append(record)
@@ -258,13 +736,35 @@ def _extract_document_record_groups(task: PublicTask, action_input: dict[str, An
         return (0, int(record_id)) if record_id.isdigit() else (1, record_id)
 
     records.sort(key=_record_sort_key)
+
+    # Apply value-based sorting if requested
+    if value_specs and sort_by_value:
+        sort_desc = str(sort_direction).lower() in ("desc", "descending", "-1")
+
+        def _value_sort_key(record: dict[str, Any]) -> tuple[bool, Any]:
+            val = record.get("extracted_values", {}).get(sort_by_value, {}).get("value")
+            # Records with values sort before records without; then by value
+            has_val = val is not None
+            return (1 if has_val else 0, val if has_val else 0)
+
+        records.sort(key=_value_sort_key, reverse=sort_desc)
+
+    # Apply day threshold filtering
     selected_records = [
         record
         for record in records
         if not filter_by_day_threshold or record.get("over_day_threshold") is True
     ]
 
-    content = {
+    # Apply value threshold filtering
+    if filter_by_value_threshold and value_specs:
+        selected_records = [
+            record
+            for record in selected_records
+            if record.get("over_value_threshold") is True
+        ]
+
+    content: dict[str, Any] = {
         "success": True,
         "path": path,
         "record_count": len(records),
@@ -278,6 +778,111 @@ def _extract_document_record_groups(task: PublicTask, action_input: dict[str, An
         "truncated": len(selected_records) > max_records,
         "records": selected_records[:max_records],
     }
+
+    # Add value_specs extraction results
+    if value_specs:
+        spec_names = [spec["name"] for spec in value_specs]
+        records_with_extracted_values = sum(
+            1 for record in records
+            if all(
+                record.get("extracted_values", {}).get(spec_name, {}).get("value") is not None
+                for spec_name in spec_names
+            )
+        )
+        records_with_any_extracted_values = sum(
+            1 for record in records
+            if any(
+                record.get("extracted_values", {}).get(spec_name, {}).get("value") is not None
+                for spec_name in spec_names
+            )
+        )
+        field_value_counts: dict[str, int] = {}
+        missing_value_record_ids_by_field: dict[str, list[str]] = {}
+        for spec_name in spec_names:
+            field_value_counts[spec_name] = sum(
+                1 for record in records
+                if record.get("extracted_values", {}).get(spec_name, {}).get("value") is not None
+            )
+            missing_value_record_ids_by_field[spec_name] = [
+                record["record_id"] for record in records
+                if record.get("extracted_values", {}).get(spec_name, {}).get("value") is None
+            ]
+
+        # Calculate source_row_count - the number of records in the source data
+        # This is the total number of grouped records with extracted values
+        source_row_count = records_with_any_extracted_values
+        expected_answer_row_count = records_with_extracted_values
+
+        # Check if any records have dates, and add date column if so
+        has_dates = any(record.get("dates") for record in records)
+
+        # Build extracted_table — include selected records (filtered), replacing None with empty string
+        extracted_columns = ["record_id"]
+        if has_dates:
+            extracted_columns.append("date")
+        extracted_columns.extend(spec_names)
+        table_records = selected_records[:max_records]  # Respect truncation
+        extracted_table: dict[str, Any] = {
+            "columns": extracted_columns,
+            "rows": [],
+        }
+        for record in table_records:
+            row: list[Any] = [record["record_id"]]
+            if has_dates:
+                dates = record.get("dates", [])
+                row.append(dates[0] if dates else "")
+            for spec_name in spec_names:
+                value = record.get("extracted_values", {}).get(spec_name, {}).get("value")
+                row.append(value if value is not None else "")
+            extracted_table["rows"].append(row)
+
+        # Count records that pass value thresholds
+        records_over_value_threshold_count = sum(
+            1 for record in selected_records
+            if record.get("over_value_threshold") is True
+        )
+
+        # Compute field_extrema (min/max for each field)
+        field_extrema: dict[str, dict[str, Any]] = {}
+        for spec in value_specs:
+            spec_name = spec["name"]
+            records_with_value = [
+                r for r in selected_records
+                if r.get("extracted_values", {}).get(spec_name, {}).get("value") is not None
+            ]
+            field_extrema[spec_name] = {"value_count": len(records_with_value)}
+            if records_with_value:
+                max_record = max(
+                    records_with_value,
+                    key=lambda r: r["extracted_values"][spec_name]["value"],
+                )
+                min_record = min(
+                    records_with_value,
+                    key=lambda r: r["extracted_values"][spec_name]["value"],
+                )
+                for extremum_type, record in [("max", max_record), ("min", min_record)]:
+                    ev = record["extracted_values"][spec_name]
+                    entry: dict[str, Any] = {
+                        "record_id": record["record_id"],
+                        "value": ev["value"],
+                        "raw": ev.get("raw", ""),
+                        "keyword": ev.get("keyword", spec_name),
+                    }
+                    dates = record.get("dates", [])
+                    if dates:
+                        entry["date"] = dates[0]
+                    field_extrema[spec_name][extremum_type] = entry
+
+        content["source_row_count"] = source_row_count
+        content["expected_answer_row_count"] = expected_answer_row_count
+        content["records_with_extracted_values_count"] = records_with_extracted_values
+        content["records_with_all_extracted_values_count"] = records_with_extracted_values
+        content["field_value_counts"] = field_value_counts
+        content["missing_value_record_ids_by_field"] = missing_value_record_ids_by_field
+        content["extracted_table"] = extracted_table
+        content["records_over_value_threshold_count"] = records_over_value_threshold_count
+        content["field_extrema"] = field_extrema
+
     return ToolExecutionResult(ok=True, content=content)
 
 
@@ -435,6 +1040,8 @@ def _normalize_answer_input(action_input: dict[str, Any], context_dir: Any = Non
                 possible_paths.append(Path(task_output_dir) / file_path)
             if context_dir:
                 possible_paths.append(Path(str(context_dir)) / file_path)
+                # Also search in csv/ subdirectory of context
+                possible_paths.append(Path(str(context_dir)) / "csv" / file_path)
             possible_paths.append(Path(file_path))
             
             import logging
@@ -496,8 +1103,19 @@ def _normalize_answer_input(action_input: dict[str, Any], context_dir: Any = Non
                     logger.error(f"File exists but is empty or has invalid format: {resolved_path}")
                     raise ValueError(f"File {resolved_path} is empty or has invalid format")
             else:
+                # List available files in searched directories to help with debugging
+                available_hints = []
+                for p in set(p.parent for p in possible_paths):
+                    if p and p.exists():
+                        csv_files = [f.name for f in p.iterdir() if f.suffix.lower() in ('.csv', '.json')]
+                        if csv_files:
+                            available_hints.append(f"  {p}/: {sorted(csv_files)}")
+                if available_hints:
+                    file_hint = "\nAvailable CSV/JSON files in searched directories:\n" + "\n".join(available_hints)
+                else:
+                    file_hint = ""
                 logger.error(f"Could not find file at path: {file_path}, tried: {possible_paths}")
-                raise FileNotFoundError(f"Could not find file at path: {file_path}, tried: {possible_paths}")
+                raise FileNotFoundError(f"Could not find file at path: {file_path}, tried: {possible_paths}.{file_hint}")
         except Exception as e:
             logger.exception(f"Error reading from CSV file {file_path}")
             # If user explicitly provided a file path, don't fall back to other methods - fail fast
@@ -548,7 +1166,12 @@ def _normalize_answer_input(action_input: dict[str, Any], context_dir: Any = Non
         (str(key), value)
         for key, value in normalized.items()
         if key not in {"thought", "action", "action_input", "columns", "rows", "data"}
-        and key != ANSWER_VALIDATION_CONTEXT_KEY
+        and key not in {
+            ANSWER_VALIDATION_CONTEXT_KEY,
+            ANSWER_EXPECTED_FINAL_ROWS_KEY,
+            ANSWER_KEEP_COLUMNS_KEY,
+            ANSWER_REQUIRES_SCALAR_KEY,
+        }
         and _is_scalar_answer_value(value)
     ]
     if scalar_items:
@@ -580,6 +1203,7 @@ def _extract_expected_answer_row_count(validation_context: Any) -> int | None:
         return None
 
     patterns = [
+        r"\bexpected[_\s-]*answer[_\s-]*row[_\s-]*count\b\s*[:=]\s*(\d+)",
         r"\bexpected[_\s-]*(?:row[_\s-]*)?count\b\s*[:=]\s*(\d+)",
         r"\bsource[_\s-]*(?:row[_\s-]*)?count\b\s*[:=]\s*(\d+)",
         r"\bsource\s+rows?\b\s*[:=]\s*(\d+)",
@@ -613,13 +1237,124 @@ def _extract_expected_answer_row_count(validation_context: Any) -> int | None:
     return max(candidates)
 
 
+def _extract_structured_expected_answer_row_count(validation_context: Any) -> int | None:
+    """Read an authoritative final-row contract from structured tool output.
+
+    Free-form logs contain many unrelated counts, so the legacy text heuristic
+    can only safely establish a lower bound.  In contrast,
+    ``extract_document_record_groups`` deliberately reports
+    ``expected_answer_row_count`` after grouping, filtering, and requiring all
+    requested extracted fields.  Preserve that distinction instead of mixing
+    source paragraph counts with final answer counts.
+    """
+    if not isinstance(validation_context, dict):
+        return None
+    observations = validation_context.get("recent_observations")
+    if not isinstance(observations, list):
+        return None
+
+    candidates: list[int] = []
+    for observation in observations:
+        if not isinstance(observation, dict):
+            continue
+        if observation.get("action") != "extract_document_record_groups":
+            continue
+        content = observation.get("content")
+        if not isinstance(content, dict):
+            continue
+        value = content.get("expected_answer_row_count")
+        if isinstance(value, int) and value >= 0:
+            candidates.append(value)
+    return candidates[-1] if candidates else None
+
+
+def _extract_requested_top_n(question: str, validation_context: Any = None) -> int | None:
+    """Return an explicit result-set limit without confusing it with source counts."""
+    question_patterns = (
+        r"\btop\s*[-:]?\s*(\d+)\b",
+        r"\b(?:limit|first|highest|lowest|best|worst)\s*[-:]?\s*(\d+)\b",
+        r"(?:前|后)\s*(\d+)\s*(?:名|位|条|个|行|项|家|只)?",
+        r"(?:仅|只)\s*(?:导出|返回|展示|显示|保留|选取)?\s*(\d+)\s*(?:条|行|个|项|名)(?:记录|结果)?",
+    )
+    context_patterns = (
+        r"\btop\s*[-:]?\s*(\d+)\b",
+        r"(?:排名截断数|截断数|导出记录数|结果条数|返回条数)\s*[（(]?[^\d\r\n]{0,20}[）)]?\s*[:：=]?\s*(\d+)",
+        r"共\s*(?:导出|返回|展示|显示|保留|选取)\s*(?:记录|结果)?\s*[:：=]?\s*(\d+)\s*(?:条|行|个|项|名)",
+    )
+
+    # Prefer the explicit question contract. Context is only a fallback for cases
+    # where it refers to a ranking/export limit configured in a video or document.
+    for text, patterns in (
+        (question, question_patterns),
+        (_validation_context_to_text(validation_context), context_patterns),
+    ):
+        candidates: list[int] = []
+        for pattern in patterns:
+            for match in re.finditer(pattern, text, flags=re.IGNORECASE):
+                try:
+                    value = int(match.group(1))
+                except (IndexError, ValueError):
+                    continue
+                if value > 0:
+                    candidates.append(value)
+        if candidates:
+            return candidates[-1]
+    return None
+
+
 def _validate_answer_completeness(
+    question: str,
     action_input: dict[str, Any],
     rows: list[list[Any]],
 ) -> ToolExecutionResult | None:
-    expected_count = _extract_expected_answer_row_count(
-        action_input.get(ANSWER_VALIDATION_CONTEXT_KEY)
+    # Skip completeness guard for breakdown/group-by questions, because
+    # aggregation inherently produces fewer rows than the source data.
+    if _question_asks_for_grouped_aggregation(question):
+        return None
+
+    validation_context = action_input.get(ANSWER_VALIDATION_CONTEXT_KEY)
+    requested_top_n = _extract_requested_top_n(question, validation_context)
+    if requested_top_n is not None:
+        if len(rows) == requested_top_n:
+            return None
+        return ToolExecutionResult(
+            ok=False,
+            content={
+                "status": "blocked",
+                "reason": "answer_row_count_does_not_match_requested_top_n",
+                "message": (
+                    f"Top-N contract requires exactly {requested_top_n} answer row(s), "
+                    f"but the submitted answer has {len(rows)} row(s). Return the ranked "
+                    "and truncated final result, not every pre-ranking candidate."
+                ),
+                "expected_row_count": requested_top_n,
+                "answer_row_count": len(rows),
+            },
+            is_terminal=False,
+        )
+
+    structured_expected_count = _extract_structured_expected_answer_row_count(
+        validation_context
     )
+    if structured_expected_count is not None and len(rows) != structured_expected_count:
+        return ToolExecutionResult(
+            ok=False,
+            content={
+                "status": "blocked",
+                "reason": "answer_row_count_does_not_match_extraction_contract",
+                "message": (
+                    "Document extraction contract requires exactly "
+                    f"{structured_expected_count} final row(s), but the submitted answer has "
+                    f"{len(rows)} row(s). Use the grouped-and-filtered extracted records; do not "
+                    "pad the answer with unrelated or empty source sections."
+                ),
+                "expected_row_count": structured_expected_count,
+                "answer_row_count": len(rows),
+            },
+            is_terminal=False,
+        )
+
+    expected_count = _extract_expected_answer_row_count(validation_context)
     if expected_count is None or len(rows) >= expected_count:
         return None
 
@@ -800,6 +1535,65 @@ def _load_knowledge_column_names(context_dir: Any) -> list[str]:
     return columns
 
 
+def _load_knowledge_example_output_columns(
+    question: str,
+    context_dir: Any = None,
+) -> list[str]:
+    """Recover an output-column contract from a matching knowledge example.
+
+    Knowledge guides often provide the canonical SQL immediately after a
+    ``Business Question``.  Parsing that contract is more reliable than a
+    growing task-specific synonym dictionary and correctly distinguishes
+    filter/grain columns from fields that should actually be returned.
+    """
+    if context_dir is None:
+        return []
+    knowledge_path = Path(str(context_dir)) / "knowledge.md"
+    if not knowledge_path.exists():
+        return []
+    try:
+        text = knowledge_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+
+    normalized_question = _normalize_column_name(question)
+    examples = re.finditer(
+        r"Business\s+Question\s*:\s*(.*?)\s*```sql\s*(.*?)```",
+        text,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    for example in examples:
+        example_question = example.group(1).strip()
+        if _normalize_column_name(example_question) != normalized_question:
+            continue
+        sql = example.group(2)
+        select_match = re.search(
+            r"\bselect\b\s+(.*?)\s+\bfrom\b",
+            sql,
+            flags=re.IGNORECASE | re.DOTALL,
+        )
+        if not select_match:
+            continue
+        expressions = [part.strip() for part in select_match.group(1).split(",")]
+        columns: list[str] = []
+        for expression in expressions:
+            alias_match = re.search(
+                r"\bas\s+([A-Za-z_][\w]*)\s*$", expression, flags=re.IGNORECASE
+            )
+            if alias_match:
+                columns.append(alias_match.group(1))
+                continue
+            simple_column = re.fullmatch(
+                r"(?:[A-Za-z_][\w]*\.)?[`\"\[]?([A-Za-z_][\w]*)[`\"\]]?",
+                expression,
+            )
+            if simple_column:
+                columns.append(simple_column.group(1))
+        if columns and len(columns) == len(expressions):
+            return columns
+    return []
+
+
 def _question_column_aliases(question: str) -> set[str]:
     question_lower = question.lower()
     aliases: set[str] = set()
@@ -824,6 +1618,10 @@ def _question_column_aliases(question: str) -> set[str]:
 
 
 def _expected_columns_for_question(question: str, context_dir: Any = None) -> list[str] | None:
+    example_columns = _load_knowledge_example_output_columns(question, context_dir)
+    if example_columns:
+        return example_columns
+
     knowledge_columns = _load_knowledge_column_names(context_dir)
     if not knowledge_columns:
         return None
@@ -847,6 +1645,35 @@ def _columns_match_expected(columns: list[str], expected_columns: list[str]) -> 
     normalized_columns = [_normalize_column_name(column) for column in columns]
     normalized_expected = [_normalize_column_name(column) for column in expected_columns]
     return normalized_columns == normalized_expected
+
+
+def _project_answer_to_expected_contract(
+    columns: list[str],
+    rows: list[list[Any]],
+    expected_columns: list[str] | None,
+) -> tuple[list[str], list[list[Any]], list[str]]:
+    """Project a superset answer onto a knowledge-derived SELECT contract."""
+    if not expected_columns:
+        return columns, rows, []
+    positions = {
+        _normalize_column_name(column): index for index, column in enumerate(columns)
+    }
+    expected_indexes: list[int] = []
+    for column in expected_columns:
+        index = positions.get(_normalize_column_name(column))
+        if index is None:
+            return columns, rows, []
+        expected_indexes.append(index)
+    if len(expected_indexes) == len(columns):
+        return columns, rows, []
+    dropped = [
+        column for index, column in enumerate(columns) if index not in expected_indexes
+    ]
+    return (
+        [columns[index] for index in expected_indexes],
+        [[row[index] for index in expected_indexes] for row in rows],
+        dropped,
+    )
 
 
 def _validate_answer_column_contract(
@@ -897,22 +1724,59 @@ def _question_mentions_column(question: str, column: str) -> bool:
     )
 
 
-def _question_asks_for_breakdown(question: str) -> bool:
+def _question_asks_for_grouped_aggregation(question: str) -> bool:
+    """Whether the requested result grain is groups rather than source rows.
+
+    Grouping words alone are insufficient: phrases such as "for each trading
+    day" still request one output row per source entity.  Require either an
+    explicit aggregation phrase or both grouping and aggregation semantics.
+    """
     question_lower = question.lower()
-    breakdown_markers = (
+    explicit_markers = (
         "分布",
         "分布情况",
-        "按",
-        "各",
-        "每",
         "group by",
+        "grouped by",
         "breakdown",
         "distribution",
         "count by",
         "tally",
         "summarize by",
+        "aggregate by",
     )
-    return any(marker in question_lower for marker in breakdown_markers)
+    if any(marker in question_lower for marker in explicit_markers):
+        return True
+
+    grouping_markers = (
+        "按",
+        "各",
+        "每",
+        "类别",
+        "类型",
+        "category",
+        "categories",
+        "each",
+        " per ",
+    )
+    aggregation_markers = (
+        "计数",
+        "统计",
+        "数量",
+        "个数",
+        "数目",
+        "多少",
+        "求和",
+        "平均",
+        "count",
+        "how many",
+        "number of",
+        "sum",
+        "average",
+    )
+    return (
+        any(marker in question_lower for marker in grouping_markers)
+        and any(marker in question_lower for marker in aggregation_markers)
+    )
 
 
 def _question_asks_for_unique_entities(question: str, columns: list[str]) -> bool:
@@ -1085,7 +1949,7 @@ def _save_result_to_file(task: PublicTask, action_input: dict[str, Any]) -> Tool
 
 
 def _answer(task: PublicTask, action_input: dict[str, Any]) -> ToolExecutionResult:
-    if _question_asks_for_breakdown(task.question) and not any(
+    if _question_asks_for_grouped_aggregation(task.question) and not any(
         key in action_input
         for key in ("columns", "rows", "data", "path", "table_path", "csv_path", "output", "answer")
     ):
@@ -1095,7 +1959,24 @@ def _answer(task: PublicTask, action_input: dict[str, Any]) -> ToolExecutionResu
             "do not submit a scalar key/value object."
         )
 
-    columns, rows = _normalize_answer_input(action_input, task.context_dir)
+    try:
+        columns, rows = _normalize_answer_input(action_input, task.context_dir)
+    except (ValueError, FileNotFoundError) as e:
+        return ToolExecutionResult(
+            ok=False,
+            content={
+                "status": "blocked",
+                "reason": "answer_file_not_found",
+                "message": str(e),
+                "hint": (
+                    "The file referenced does not exist. If you used a relative filename, "
+                    "check that the file was actually created. Use execute_python to list "
+                    "available files in the output directory with 'import os; print(os.listdir(\".\"))', "
+                    "or pass columns/rows data directly to answer instead of a file path."
+                ),
+            },
+            is_terminal=False,
+        )
     if not isinstance(columns, list) or not columns or not all(isinstance(item, str) for item in columns):
         raise ValueError("answer.columns must be a non-empty list of strings.")
     if not isinstance(rows, list):
@@ -1109,6 +1990,50 @@ def _answer(task: PublicTask, action_input: dict[str, Any]) -> ToolExecutionResu
             raise ValueError("Each answer row must match the number of columns.")
         normalized_rows.append([_normalize_empty_answer_cell(value) for value in row])
 
+    if normalized_rows and not any(
+        value != "" for row in normalized_rows for value in row
+    ):
+        return ToolExecutionResult(
+            ok=False,
+            content={
+                "status": "blocked",
+                "reason": "answer_contains_no_non_empty_values",
+                "message": (
+                    "The submitted table contains rows but no non-empty values. "
+                    "Do not use empty placeholder rows as evidence of completeness."
+                ),
+            },
+            is_terminal=False,
+        )
+
+    validation_context = action_input.get(ANSWER_VALIDATION_CONTEXT_KEY)
+    if not normalized_rows and validation_context is not None:
+        expected_from_context = _extract_expected_answer_row_count(validation_context)
+        context_text = _validation_context_to_text(validation_context)
+        has_structured_zero = bool(
+            re.search(r"\brow[_\s-]*count\b\s*[:=]\s*0\b", context_text, re.IGNORECASE)
+        )
+        if expected_from_context and not has_structured_zero:
+            return ToolExecutionResult(
+                ok=False,
+                content={
+                    "status": "blocked",
+                    "reason": "empty_answer_without_zero_result_evidence",
+                    "message": (
+                        "The submitted answer is empty, but recent extraction evidence "
+                        f"indicates {expected_from_context} expected row(s)."
+                    ),
+                },
+                is_terminal=False,
+            )
+
+    expected_columns = _expected_columns_for_question(task.question, task.context_dir)
+    columns, normalized_rows, contract_dropped_columns = (
+        _project_answer_to_expected_contract(
+            list(columns), normalized_rows, expected_columns
+        )
+    )
+
     column_contract_error = _validate_answer_column_contract(
         task.question,
         list(columns),
@@ -1117,11 +2042,12 @@ def _answer(task: PublicTask, action_input: dict[str, Any]) -> ToolExecutionResu
     if column_contract_error is not None:
         return column_contract_error
 
-    columns, normalized_rows, dropped_columns = _project_answer_columns_for_question(
+    columns, normalized_rows, context_dropped_columns = _project_answer_columns_for_question(
         task.question,
         list(columns),
         normalized_rows,
     )
+    dropped_columns = contract_dropped_columns + context_dropped_columns
     null_filter_error = _validate_answer_did_not_drop_null_rows(
         task,
         action_input,
@@ -1131,7 +2057,7 @@ def _answer(task: PublicTask, action_input: dict[str, Any]) -> ToolExecutionResu
     if null_filter_error is not None:
         return null_filter_error
 
-    completeness_error = _validate_answer_completeness(action_input, normalized_rows)
+    completeness_error = _validate_answer_completeness(task.question, action_input, normalized_rows)
     if completeness_error is not None:
         return completeness_error
 
@@ -1264,6 +2190,10 @@ def create_default_tool_registry(include_fork_subagent: bool = True) -> ToolRegi
                 "[MODERATE] Execute arbitrary Python code with the task context directory as the "
                 "working directory. The tool returns the code's captured stdout as `output`. "
                 f"The execution timeout is fixed at {EXECUTE_PYTHON_TIMEOUT_SECONDS} seconds. "
+                "Files generated by earlier execute_python calls and files created by "
+                "save_pdf_to_markdown are available again under their exact output filename. "
+                "Reuse the exact filename returned by the producing tool; never add suffixes "
+                "such as `_extracted` unless you explicitly created that file. "
                 "Use this for: file listing, data filtering, aggregating CSV data, or any custom computation. "
                 "More flexible than read_csv for exploring many files."
             ),
@@ -1299,16 +2229,27 @@ def create_default_tool_registry(include_fork_subagent: bool = True) -> ToolRegi
                 "regex when a knowledge.md table is backed by a narrative document. It returns each grouped "
                 "record's paragraphs, day-number values, identifier numbers, and compact previews. If you need "
                 "candidate aliases/names, first inspect a few examples with read_doc, then pass explicit "
-                "`candidate_alias_patterns` or `candidate_name_patterns` learned from this document."
+                "`candidate_alias_patterns` or `candidate_name_patterns` learned from this document. "
+                "Day-threshold filtering is optional and disabled by default; enable it only when the question "
+                "explicitly asks to filter records by a number of days. Do not copy the day-threshold fields "
+                "for ordinary record extraction."
             ),
             input_schema={
                 "path": "doc/table_name.md",
-                "day_threshold": 1000,
-                "filter_by_day_threshold": True,
+                "file_path": "compatible alias for path",
+                "day_threshold": None,
+                "filter_by_day_threshold": False,
                 "max_records": 80,
                 "include_text": False,
                 "candidate_alias_patterns": ["regex with one capture group for aliases"],
                 "candidate_name_patterns": ["regex with one capture group for names"],
+                "value_specs": [
+                    {
+                        "name": "output_field",
+                        "keywords": ["document phrase", "wording variant"],
+                        "select": "last",
+                    }
+                ],
             },
         ),
         "read_json": ToolSpec(
@@ -1323,7 +2264,13 @@ def create_default_tool_registry(include_fork_subagent: bool = True) -> ToolRegi
         ),
         "save_pdf_to_markdown": ToolSpec(
             name="save_pdf_to_markdown",
-            description="[MODERATE] Parse a PDF file and save it as a markdown file in the task output directory. Useful for large PDFs that can't be fully read via read_pdf.",
+            description=(
+                "[MODERATE] Parse a PDF file and save it as a markdown file in the task output "
+                "directory. The result returns `output_filename` and `output_path`; subsequent "
+                "execute_python calls must reuse that exact filename (it is automatically made "
+                "available for relative-path reads). Useful for large PDFs that can't be fully "
+                "read via read_pdf."
+            ),
             input_schema={"path": "relative/path/to/file.pdf"},
         ),
     }

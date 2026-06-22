@@ -7,14 +7,70 @@ from data_agent_baseline.agents.model import ModelStep
 
 
 def _strip_json_fence(raw_response: str) -> str:
-    text = raw_response.strip()
+    text = raw_response.strip().lstrip("\ufeff")
     fence_match = re.search(r"```json\s*(.*?)\s*```", text, flags=re.IGNORECASE | re.DOTALL)
     if fence_match is not None:
         return fence_match.group(1).strip()
     generic_fence_match = re.search(r"```\s*(.*?)\s*```", text, flags=re.DOTALL)
     if generic_fence_match is not None:
         return generic_fence_match.group(1).strip()
+
+    # Streaming or output-token limits can drop only the closing fence while
+    # leaving a complete JSON object behind.  Treat the remainder after an
+    # opening fence as the payload; otherwise json.raw_decode sees the leading
+    # backticks and raises the opaque "Expecting value ... column 1" error.
+    opening_fence_match = re.search(r"```(?:json)?\s*", text, flags=re.IGNORECASE)
+    if opening_fence_match is not None:
+        return text[opening_fence_match.end():].strip()
     return text
+
+
+def _normalize_python_literals(text: str) -> str:
+    """Translate Python literals emitted outside JSON strings to JSON literals."""
+    replacements = {"True": "true", "False": "false", "None": "null"}
+    result: list[str] = []
+    index = 0
+    in_string = False
+    escape_next = False
+
+    while index < len(text):
+        char = text[index]
+        if escape_next:
+            result.append(char)
+            escape_next = False
+            index += 1
+            continue
+        if char == "\\" and in_string:
+            result.append(char)
+            escape_next = True
+            index += 1
+            continue
+        if char == '"':
+            in_string = not in_string
+            result.append(char)
+            index += 1
+            continue
+        if not in_string:
+            matched = False
+            for python_literal, json_literal in replacements.items():
+                if not text.startswith(python_literal, index):
+                    continue
+                before = text[index - 1] if index else ""
+                end = index + len(python_literal)
+                after = text[end] if end < len(text) else ""
+                if (not before or not (before.isalnum() or before == "_")) and (
+                    not after or not (after.isalnum() or after == "_")
+                ):
+                    result.append(json_literal)
+                    index = end
+                    matched = True
+                    break
+            if matched:
+                continue
+        result.append(char)
+        index += 1
+
+    return "".join(result)
 
 
 def _sanitize_json_string(text: str) -> str:
@@ -237,6 +293,7 @@ def _normalize_action_input(action: str, action_input: object) -> dict[str, obje
 
 def parse_model_step(raw_response: str) -> ModelStep:
     normalized = _strip_json_fence(raw_response)
+    normalized = _normalize_python_literals(normalized)
     sanitized = _sanitize_json_string(normalized)
     fixed = _fix_common_json_errors(sanitized)
     payload = _load_single_json_object(fixed)

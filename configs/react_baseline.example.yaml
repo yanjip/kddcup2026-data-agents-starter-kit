@@ -11,6 +11,8 @@ agent:
   max_main_steps: 30
   max_subagent_steps: 20
   max_subagents: 3
+  # Review the first valid candidate once; execute at most one verification tool call.
+  answer_verification_max_steps: 5
 
 run:
   output_dir: artifacts/runs

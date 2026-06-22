@@ -34,6 +34,10 @@ class AgentConfig:
     max_subagent_steps: int = 12
     max_subagents: int = 6
     max_input_length: int = 250000  # 模型最大输入长度限制（按字符估算 token）
+    # Extra model turns allowed after the first valid candidate answer. A value of
+    # zero disables answer verification. Regardless of this value, only one tool
+    # check may be executed and a candidate is reviewed at most once.
+    answer_verification_max_steps: int = 5
 
 
 @dataclass(frozen=True, slots=True)
@@ -83,6 +87,13 @@ def load_app_config(config_path: Path) -> AppConfig:
         max_subagent_steps=int(agent_payload.get("max_subagent_steps", agent_defaults.max_subagent_steps)),
         max_subagents=int(agent_payload.get("max_subagents", agent_defaults.max_subagents)),
         max_input_length=int(agent_payload.get("max_input_length", agent_defaults.max_input_length)),
+        answer_verification_max_steps=max(
+            0,
+            int(agent_payload.get(
+                "answer_verification_max_steps",
+                agent_defaults.answer_verification_max_steps,
+            )),
+        ),
     )
     raw_run_id = run_payload.get("run_id")
     run_id = run_defaults.run_id
