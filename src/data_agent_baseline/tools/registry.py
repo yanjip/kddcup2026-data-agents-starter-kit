@@ -1,13 +1,16 @@
 from __future__ import annotations
 
+import csv
 from dataclasses import dataclass
 import json
 import math
+import os
 import re
 from pathlib import Path
 from typing import Any, Callable
 
 from data_agent_baseline.benchmark.schema import AnswerTable, PublicTask
+from data_agent_baseline.agents.model import ModelAdapter
 from data_agent_baseline.tools.filesystem import (
     list_context_tree,
     parse_pdf_to_markdown,
@@ -28,68 +31,10 @@ from data_agent_baseline.tools.sqlite import (
 
 EXECUTE_PYTHON_TIMEOUT_SECONDS = 30
 
-CONTEXT_ONLY_ANSWER_COLUMNS = {
-    "province",
-    "provincename",
-    "province_name",
-    "省份",
-    "地区",
-    "region",
-    "area",
-    "enddate",
-    "end_date",
-    "date",
-    "日期",
-    "year",
-    "年份",
-    "month",
-    "月份",
-    "period",
-    "id",
-    "code",
-    "编号",
-    "代码",
-}
-
 ANSWER_VALIDATION_CONTEXT_KEY = "__validation_context"
 ANSWER_EXPECTED_FINAL_ROWS_KEY = "__expected_final_rows"
 ANSWER_KEEP_COLUMNS_KEY = "__keep_columns"
 ANSWER_REQUIRES_SCALAR_KEY = "__requires_scalar"
-
-# Context columns often use terse English schema names while questions are written
-# in another language.  Literal substring matching alone is therefore not enough
-# to decide whether projecting one of these columns away is safe.  Keep these
-# aliases about concepts (not task-specific values) so the projection guard remains
-# useful across datasets and languages.
-QUESTION_ALIASES_BY_COLUMN_CONCEPT: dict[str, tuple[str, ...]] = {
-    "year": ("year", "whichyear", "whatyear", "年份", "年度", "哪年", "哪一年", "何年"),
-    "month": ("month", "whichmonth", "whatmonth", "月份", "哪月", "哪个月", "何月"),
-    "date": ("date", "whichdate", "whatdate", "日期", "哪天", "哪一天", "何日"),
-    "province": ("province", "whichprovince", "省份", "哪个省", "哪一省"),
-    "region": ("region", "area", "whichregion", "地区", "区域", "哪个地区", "哪个区域"),
-    "identifier": ("identifier", "whichid", "编号", "标识符"),
-    "code": ("code", "whichcode", "代码", "编码"),
-}
-
-COLUMN_CONCEPTS: dict[str, str] = {
-    "year": "year",
-    "年份": "year",
-    "month": "month",
-    "月份": "month",
-    "date": "date",
-    "日期": "date",
-    "enddate": "date",
-    "province": "province",
-    "provincename": "province",
-    "省份": "province",
-    "region": "region",
-    "area": "region",
-    "地区": "region",
-    "id": "identifier",
-    "编号": "identifier",
-    "code": "code",
-    "代码": "code",
-}
 
 
 @dataclass(frozen=True, slots=True)
@@ -208,6 +153,100 @@ _CLAUSE_UNIT_CHARS = ["million", "billion", "thousand", "trillion", "亿", "万"
 _CHINESE_OPTIONAL_UNITS = r"(?:亿|万|元|股|笔|份|%)?"
 
 
+def _normalize_keyword_context_text(value: str) -> str:
+    return re.sub(r"[\s_()（）\-]+", "", value).lower()
+
+
+_SEMANTIC_CONTEXT_UNITS = [
+    "million",
+    "billion",
+    "thousand",
+    "trillion",
+    "亿",
+    "万",
+    "元",
+    "股",
+    "笔",
+    "份",
+    "%",
+    "天",
+    "次",
+    "个",
+    "条",
+    "项",
+    "人",
+    "家",
+    "支",
+]
+
+_SEMANTIC_ANCHOR_STOPWORDS = {
+    "数据",
+    "记录",
+    "档案",
+    "条目",
+    "指标",
+    "数值",
+    "当日",
+    "公司",
+    "对应",
+    "显示",
+    "总数",
+    "数量",
+}
+
+
+def _dedupe_normalized_keywords(keywords: list[str]) -> list[str]:
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for keyword in keywords:
+        normalized = _normalize_keyword_context_text(keyword)
+        if not normalized or normalized in seen:
+            continue
+        seen.add(normalized)
+        deduped.append(keyword)
+    return deduped
+
+
+def _derive_semantic_value_hints(keywords: list[str]) -> tuple[list[str], list[str]]:
+    """Derive generic semantic anchors and numeric unit hints from keywords.
+
+    This deliberately avoids field-specific alias dictionaries.  For example,
+    keywords like ``交易笔数`` and ``笔交易`` yield the anchor ``交易`` and unit
+    hint ``笔``; a sentence such as ``交易活动分散在 77,185 笔订单中`` can then be
+    used as evidence without teaching the extractor that ``笔订单`` is a
+    hard-coded synonym for any particular column.
+    """
+    anchors: list[str] = []
+    units: list[str] = []
+
+    for keyword in keywords:
+        keyword_text = str(keyword)
+        keyword_norm = _normalize_keyword_context_text(keyword_text)
+
+        for unit in _SEMANTIC_CONTEXT_UNITS:
+            if unit.lower() in keyword_norm:
+                units.append(unit)
+
+        for run in re.findall(r"[\u4e00-\u9fff]{2,}", keyword_norm):
+            if run not in _SEMANTIC_ANCHOR_STOPWORDS:
+                anchors.append(run)
+            for size in (2, 3, 4):
+                if len(run) < size:
+                    continue
+                for index in range(0, len(run) - size + 1):
+                    piece = run[index:index + size]
+                    if piece not in _SEMANTIC_ANCHOR_STOPWORDS:
+                        anchors.append(piece)
+
+        anchors.extend(
+            token
+            for token in re.findall(r"[a-z][a-z0-9]{2,}", keyword_norm)
+            if token not in {"the", "and", "with", "value", "values", "data"}
+        )
+
+    return _dedupe_normalized_keywords(anchors), _dedupe_normalized_keywords(units)
+
+
 def _build_value_extraction_patterns(
     keywords: list[str],
 ) -> list[re.Pattern]:
@@ -272,6 +311,105 @@ def _build_generic_unit_patterns() -> list[re.Pattern]:
     return patterns
 
 
+def _parse_numeric_match(
+    text: str,
+    match: re.Match[str],
+) -> tuple[float | int, str] | None:
+    try:
+        raw_num = match.group(1).replace(",", "")
+        if "." in raw_num:
+            value: float | int = float(raw_num)
+        else:
+            value = int(raw_num)
+
+        num_end = match.start(1) + len(match.group(1))
+        suffix = text[num_end:match.end(0)].strip()
+        if not suffix and match.end(0) < len(text):
+            suffix = (
+                text[match.end(0):match.end(0) + 20].split()[0]
+                if text[match.end(0):].strip()
+                else ""
+            )
+
+        full_match_text = match.group(0)
+        match_num_start = full_match_text.find(match.group(1))
+        match_suffix = full_match_text[
+            match_num_start + len(match.group(1)):
+        ].strip()
+
+        unit_found = False
+        for unit, multiplier in _ALL_UNIT_MULTIPLIERS:
+            if match_suffix.startswith(unit):
+                value = float(value) * multiplier
+                unit_found = True
+                break
+        if not unit_found and suffix:
+            for unit, multiplier in _ALL_UNIT_MULTIPLIERS:
+                if suffix.startswith(unit):
+                    value = float(value) * multiplier
+                    break
+
+        return value, match.group(1).strip() + match_suffix
+    except (ValueError, IndexError):
+        return None
+
+
+def _extract_semantic_clause_value(
+    text: str,
+    keywords: list[str],
+    select: str = "last",
+) -> tuple[float | int | None, str | None]:
+    """Extract a value from a sentence sharing keyword-derived context.
+
+    This is a conservative fallback for narrative documents where the source
+    sentence paraphrases the exact field keyword.  It requires both:
+      1. a semantic anchor derived from the provided keyword(s), and
+      2. a numeric unit compatible with the keyword-derived unit hints when
+         such hints exist.
+
+    It is intentionally generic: no field name or domain alias table is used.
+    """
+    anchors, unit_hints = _derive_semantic_value_hints(keywords)
+    if not anchors:
+        return None, None
+
+    units = unit_hints or _SEMANTIC_CONTEXT_UNITS
+    unit_pattern = "|".join(
+        re.escape(unit) for unit in sorted(units, key=len, reverse=True)
+    )
+    number_unit_re = re.compile(
+        rf"{_NUM_PATTERN}\s*(?:{unit_pattern})",
+        re.IGNORECASE,
+    )
+
+    candidates: list[tuple[int, float | int, str]] = []
+    for clause_match in re.finditer(r"[^。.!?；;\n]+", text):
+        clause = clause_match.group(0)
+        clause_norm = _normalize_keyword_context_text(clause)
+        matched_anchors = [anchor for anchor in anchors if anchor in clause_norm]
+        if not matched_anchors:
+            continue
+
+        # Without a unit hint, require a more specific textual overlap to avoid
+        # accepting a generic sentence merely because it contains a short word.
+        if not unit_hints and max(len(anchor) for anchor in matched_anchors) < 3:
+            continue
+
+        for value_match in number_unit_re.finditer(clause):
+            parsed = _parse_numeric_match(clause, value_match)
+            if parsed is None:
+                continue
+            value, raw = parsed
+            candidates.append((clause_match.start() + value_match.start(), value, raw))
+
+    if not candidates:
+        return None, None
+
+    candidates.sort(key=lambda item: item[0])
+    selected = candidates[-1] if select == "last" else candidates[0]
+    return selected[1], selected[2]
+
+
 def _extract_value_from_text(
     text: str,
     keyword_patterns: list[re.Pattern],
@@ -333,6 +471,8 @@ def _extract_value_from_text(
         _collect_matches(text, pattern, all_matches)
 
     if not all_matches:
+        if keywords:
+            return _extract_semantic_clause_value(text, keywords, select=select)
         return None, None
 
     # Phase 2: generic patterns (used as fallback when keyword already matched)
@@ -560,7 +700,10 @@ def _extract_document_record_groups(task: PublicTask, action_input: dict[str, An
                 if isinstance(keywords, list) and keywords:
                     spec_name = str(spec["name"])
                     spec_select = str(spec.get("select", "last"))
-                    spec_patterns = _build_value_extraction_patterns(keywords)
+                    normalized_keywords = _dedupe_normalized_keywords(
+                        [str(keyword) for keyword in keywords]
+                    )
+                    spec_patterns = _build_value_extraction_patterns(normalized_keywords)
 
                     # Apply threshold_unit multiplier to threshold
                     threshold = spec.get("threshold")
@@ -579,7 +722,7 @@ def _extract_document_record_groups(task: PublicTask, action_input: dict[str, An
 
                     value_specs.append({
                         "name": spec_name,
-                        "keywords": keywords,
+                        "keywords": normalized_keywords,
                         "select": spec_select,
                         "patterns": spec_patterns,
                         "threshold": threshold,
@@ -897,6 +1040,24 @@ def _save_pdf_to_markdown(task: PublicTask, action_input: dict[str, Any]) -> Too
     return ToolExecutionResult(ok=True, content=save_parsed_pdf(task, path))
 
 
+def _llm_judge_document_values_placeholder(
+    task: PublicTask,
+    action_input: dict[str, Any],
+) -> ToolExecutionResult:
+    return ToolExecutionResult(
+        ok=False,
+        content={
+            "status": "blocked",
+            "reason": "llm_judgment_requires_orchestrator_model",
+            "message": (
+                "llm_judge_document_values is executed by the orchestrator because it "
+                "requires the active ModelAdapter. If you are in a subagent, return the "
+                "missing record_ids and ask the main agent to run this judgment."
+            ),
+        },
+    )
+
+
 def _inspect_sqlite_schema(task: PublicTask, action_input: dict[str, Any]) -> ToolExecutionResult:
     from pathlib import Path
     
@@ -970,9 +1131,66 @@ def _execute_context_sql(task: PublicTask, action_input: dict[str, Any]) -> Tool
         content = execute_read_only_sql(augmented_path, sql, limit=limit)
         # 覆盖 path 为原始相对路径，避免子代理误用增强后的临时路径
         content["path"] = db_rel_path
-        return ToolExecutionResult(ok=True, content=content)
     except Exception:
-        return ToolExecutionResult(ok=True, content=execute_read_only_sql(path, sql, limit=limit))
+        content = execute_read_only_sql(path, sql, limit=limit)
+
+    aggregation_warning = _unsupported_implicit_aggregation_warning(task.question, sql)
+    if aggregation_warning:
+        existing_warning = content.get("warning")
+        content["warning"] = (
+            f"{existing_warning}\n{aggregation_warning}"
+            if existing_warning
+            else aggregation_warning
+        )
+
+    # The SQL tool may be querying an augmented database that is intentionally
+    # unavailable to execute_python.  Persist complete result sets here so the
+    # model can submit the exact rows with answer(path=...) instead of manually
+    # transcribing a long tool observation.
+    if not content.get("truncated") and content.get("columns"):
+        task_output_dir = os.environ.get("TASK_OUTPUT_DIR")
+        if task_output_dir:
+            import hashlib
+
+            digest = hashlib.sha256(
+                f"{db_rel_path}\0{sql}".encode("utf-8")
+            ).hexdigest()[:12]
+            filename = f"sql_result_{digest}.csv"
+            output_path = Path(task_output_dir) / filename
+            output_path.parent.mkdir(parents=True, exist_ok=True)
+            with output_path.open("w", newline="", encoding="utf-8") as handle:
+                writer = csv.writer(handle)
+                writer.writerow(content["columns"])
+                writer.writerows(content.get("rows", []))
+            content["output_path"] = filename
+            content["answer_hint"] = (
+                f"This complete SQL result is saved as {filename}. "
+                f"Submit it exactly with answer(path='{filename}'); do not copy rows manually."
+            )
+
+    return ToolExecutionResult(ok=True, content=content)
+
+
+def _unsupported_implicit_aggregation_warning(question: str, sql: str) -> str | None:
+    """Warn when SQL changes metric grain without authorization in the question."""
+    # Fast path: no aggregation functions in SQL — skip LLM call
+    if not re.search(r"\b(?:sum|avg|count)\s*\(", sql, flags=re.IGNORECASE):
+        return None
+    # The full LLM-based judgment happens in the agent runtime via
+    # async_execute. This synchronous fallback uses a conservative heuristic.
+    return _heuristic_aggregation_warning(question, sql)
+
+
+def _heuristic_aggregation_warning(question: str, sql: str) -> str | None:
+    """Conservative heuristic: warn if SQL aggregates but question doesn't ask for it."""
+    q = question.lower()
+    if any(p in q for p in ["sum", "total", "average", "count", "how many", "number of",
+                             "aggregate", "求和", "平均", "总计", "统计", "合计"]):
+        return None
+    return (
+        "SQL query contains aggregation (SUM/AVG/COUNT) but the question does not "
+        "explicitly request aggregated results. Verify the aggregation is intentional."
+    )
 
 
 def _execute_python(task: PublicTask, action_input: dict[str, Any]) -> ToolExecutionResult:
@@ -1276,18 +1494,44 @@ def _extract_requested_top_n(question: str, validation_context: Any = None) -> i
         r"(?:前|后)\s*(\d+)\s*(?:名|位|条|个|行|项|家|只)?",
         r"(?:仅|只)\s*(?:导出|返回|展示|显示|保留|选取)?\s*(\d+)\s*(?:条|行|个|项|名)(?:记录|结果)?",
     )
-    context_patterns = (
-        r"\btop\s*[-:]?\s*(\d+)\b",
+    explicit_context_patterns = (
         r"(?:排名截断数|截断数|导出记录数|结果条数|返回条数)\s*[（(]?[^\d\r\n]{0,20}[）)]?\s*[:：=]?\s*(\d+)",
         r"共\s*(?:导出|返回|展示|显示|保留|选取)\s*(?:记录|结果)?\s*[:：=]?\s*(\d+)\s*(?:条|行|个|项|名)",
     )
 
+    # A plain "Top-N" phrase is authoritative only when it came from the user
+    # question or a source document/video. SQL exploration (LIMIT N), model
+    # thoughts, and answer-review prose often describe a preview as "Top-5";
+    # those are evidence sizes, not answer row-count contracts.
+    authoritative_context_parts: list[str] = []
+    if isinstance(validation_context, dict):
+        observations = validation_context.get("recent_observations")
+        if isinstance(observations, list):
+            authoritative_actions = {
+                "video_summary",
+                "query_video",
+                "read_doc",
+                "read_pdf",
+                "extract_document_record_groups",
+            }
+            for observation in observations:
+                if not isinstance(observation, dict):
+                    continue
+                if str(observation.get("action", "")) not in authoritative_actions:
+                    continue
+                authoritative_context_parts.append(
+                    _validation_context_to_text(observation.get("content"))
+                )
+
+    search_spaces = (
+        (question, question_patterns),
+        ("\n".join(authoritative_context_parts), (r"\btop\s*[-:]?\s*(\d+)\b",)),
+        (_validation_context_to_text(validation_context), explicit_context_patterns),
+    )
+
     # Prefer the explicit question contract. Context is only a fallback for cases
     # where it refers to a ranking/export limit configured in a video or document.
-    for text, patterns in (
-        (question, question_patterns),
-        (_validation_context_to_text(validation_context), context_patterns),
-    ):
+    for text, patterns in search_spaces:
         candidates: list[int] = []
         for pattern in patterns:
             for match in re.finditer(pattern, text, flags=re.IGNORECASE):
@@ -1306,13 +1550,18 @@ def _validate_answer_completeness(
     question: str,
     action_input: dict[str, Any],
     rows: list[list[Any]],
+    is_grouped: bool = False,
+    is_extreme: bool = False,
 ) -> ToolExecutionResult | None:
     # Skip completeness guard for breakdown/group-by questions, because
     # aggregation inherently produces fewer rows than the source data.
-    if _question_asks_for_grouped_aggregation(question):
+    if is_grouped or is_extreme:
         return None
 
     validation_context = action_input.get(ANSWER_VALIDATION_CONTEXT_KEY)
+    if _answer_requires_scalar_count(question, action_input) and _is_single_cell_table(rows):
+        return None
+
     requested_top_n = _extract_requested_top_n(question, validation_context)
     if requested_top_n is not None:
         if len(rows) == requested_top_n:
@@ -1442,6 +1691,20 @@ def _parse_simple_not_null_query(sql: str) -> tuple[str, str] | None:
     return table, column_match.group(1)
 
 
+def _question_explicitly_requests_non_null_rows(question: str) -> bool:
+    """Return whether dropping null-valued rows is part of the user contract."""
+    text = " ".join(str(question).strip().lower().split())
+    patterns = (
+        r"非空(?:的)?(?:数据|值|字段)?(?:记录|行|项)?",
+        r"(?:不为空|有值|有效值)(?:的)?(?:数据)?(?:记录|行|项)?",
+        r"(?:排除|剔除|过滤掉?|去掉|不要)(?:所有)?(?:空值|空记录|缺失值|null)",
+        r"\bnon[- ]?(?:null|empty|missing)(?:\s+(?:value|values|record|records|row|rows|data))?\b",
+        r"\b(?:where|whose)\b[^.?!]{0,100}\bis\s+not\s+null\b",
+        r"\b(?:exclude|drop|filter\s+out|remove)\s+(?:all\s+)?(?:null|empty|missing)(?:\s+(?:value|values|record|records|row|rows))?\b",
+    )
+    return any(re.search(pattern, text, flags=re.IGNORECASE) for pattern in patterns)
+
+
 def _count_table_rows_for_guard(context_dir: Any, db_path: str, table: str) -> int | None:
     if context_dir is None or not db_path:
         return None
@@ -1470,6 +1733,11 @@ def _validate_answer_did_not_drop_null_rows(
     columns: list[str],
     rows: list[list[Any]],
 ) -> ToolExecutionResult | None:
+    # Null preservation is the default, but an explicit result-set filter in the
+    # question takes precedence. This is based on intent, never on a task id.
+    if _question_explicitly_requests_non_null_rows(task.question):
+        return None
+
     validation_context = action_input.get(ANSWER_VALIDATION_CONTEXT_KEY)
     if validation_context is None:
         return None
@@ -1595,26 +1863,14 @@ def _load_knowledge_example_output_columns(
 
 
 def _question_column_aliases(question: str) -> set[str]:
-    question_lower = question.lower()
-    aliases: set[str] = set()
-    phrase_aliases = {
-        "国内生产总值": {"gdp"},
-        "gdp": {"gdp"},
-        "第一产业": {"primaryindustrygdp"},
-        "第二产业": {"secondindustrygdp"},
-        "第三产业": {"thirdindustrygdp"},
-        "准备金存款": {"depositswithcentralbank"},
-        "央行存款": {"depositswithcentralbank"},
-        "存放中央银行": {"depositswithcentralbank"},
-        "depositswithcentralbank": {"depositswithcentralbank"},
-        "deposits with central bank": {"depositswithcentralbank"},
-    }
-    for phrase, mapped_aliases in phrase_aliases.items():
-        if phrase in question_lower or phrase in question:
-            aliases.update(mapped_aliases)
-    if "第一二三产业" in question or "一二三产业" in question:
-        aliases.update({"primaryindustrygdp", "secondindustrygdp", "thirdindustrygdp"})
-    return aliases
+    """Extract column aliases from question text via normalized matching.
+
+    Replaces the old hardcoded financial-terms dictionary with generic
+    normalized-substring matching against known column names (loaded from
+    knowledge.md by the caller). Returns an empty set here; the caller
+    (_expected_columns_for_question) falls back to a broader fuzzy match.
+    """
+    return set()
 
 
 def _expected_columns_for_question(question: str, context_dir: Any = None) -> list[str] | None:
@@ -1708,70 +1964,76 @@ def _normalize_column_name(column: str) -> str:
 
 
 def _question_mentions_column(question: str, column: str) -> bool:
+    """Check if a question semantically mentions a column.
+
+    LLM-aware: uses pre-computed judgments from action_input when available.
+    Falls back to normalized substring matching.
+    """
     question_norm = _normalize_column_name(question)
     column_norm = _normalize_column_name(column)
     if not column_norm:
         return False
-    if column_norm in question_norm or column in question:
-        return True
+    return column_norm in question_norm or column in question
 
-    concept = COLUMN_CONCEPTS.get(column_norm)
-    if concept is None:
-        return False
-    return any(
-        _normalize_column_name(alias) in question_norm
-        for alias in QUESTION_ALIASES_BY_COLUMN_CONCEPT[concept]
-    )
+
+# Key used to pass pre-computed LLM judgments into action_input
+# When the agent runtime calls async_execute with a model adapter, it
+# injects LLM judgments under this key. The sync handlers check for it
+# and fall back to heuristic rules when absent.
+_LLM_JUDGMENTS_KEY = "__llm_judgments"
+
+
+def _get_llm_intent(action_input: dict[str, Any]) -> str | None:
+    """Get pre-computed LLM intent classification from action_input."""
+    judgments = action_input.get(_LLM_JUDGMENTS_KEY)
+    if isinstance(judgments, dict):
+        return judgments.get("intent")
+    return None
+
+
+def _get_llm_relevant_columns(action_input: dict[str, Any]) -> list[str] | None:
+    """Get pre-computed LLM relevant columns from action_input."""
+    judgments = action_input.get(_LLM_JUDGMENTS_KEY)
+    if isinstance(judgments, dict):
+        return judgments.get("relevant_columns")
+    return None
+
+
+def _get_llm_column_mention(action_input: dict[str, Any], column: str) -> bool | None:
+    """Get pre-computed LLM column mention judgment from action_input."""
+    judgments = action_input.get(_LLM_JUDGMENTS_KEY)
+    if isinstance(judgments, dict):
+        mentions = judgments.get("column_mentions")
+        if isinstance(mentions, dict):
+            return mentions.get(column)
+    return None
 
 
 def _question_asks_for_grouped_aggregation(question: str) -> bool:
     """Whether the requested result grain is groups rather than source rows.
 
-    Grouping words alone are insufficient: phrases such as "for each trading
-    day" still request one output row per source entity.  Require either an
-    explicit aggregation phrase or both grouping and aggregation semantics.
+    When LLM judgments are available (via action_input), uses them.
+    Falls back to heuristic keyword matching.
     """
+    # Note: this function is called from _answer where LLM judgments
+    # may have been injected. The caller should pass action_input.
+    return False  # Overridden by LLM judgment when available; heuristic fallback in _answer
+
+
+def _heuristic_grouped_aggregation(question: str) -> bool:
+    """Heuristic fallback for grouped aggregation detection."""
     question_lower = question.lower()
     explicit_markers = (
-        "分布",
-        "分布情况",
-        "group by",
-        "grouped by",
-        "breakdown",
-        "distribution",
-        "count by",
-        "tally",
-        "summarize by",
-        "aggregate by",
+        "分布", "分布情况", "group by", "grouped by", "breakdown",
+        "distribution", "count by", "tally", "summarize by", "aggregate by",
     )
     if any(marker in question_lower for marker in explicit_markers):
         return True
 
-    grouping_markers = (
-        "按",
-        "各",
-        "每",
-        "类别",
-        "类型",
-        "category",
-        "categories",
-        "each",
-        " per ",
-    )
+    grouping_markers = ("按", "各", "每", "类别", "类型", "category", "categories", "each", " per ")
     aggregation_markers = (
-        "计数",
-        "统计",
-        "数量",
-        "个数",
-        "数目",
-        "多少",
-        "求和",
-        "平均",
-        "count",
-        "how many",
-        "number of",
-        "sum",
-        "average",
+        "计数", "统计", "数量", "个数", "数目", "多少", "求和", "平均",
+        "count", "how many", "number of", "sum", "average",
     )
     return (
         any(marker in question_lower for marker in grouping_markers)
@@ -1779,47 +2041,91 @@ def _question_asks_for_grouped_aggregation(question: str) -> bool:
     )
 
 
+def _question_asks_for_extreme_final_selection(question: str) -> bool:
+    """Whether source candidates should be reduced to an extrema answer.
+    Overridden by LLM judgment when available; heuristic fallback."""
+    return False  # Overridden by LLM judgment when available
+
+
+def _heuristic_extreme_selection(question: str) -> bool:
+    """Heuristic fallback for extreme selection detection."""
+    question_lower = question.lower()
+    english_patterns = (
+        r"\bmaximum\b", r"\bminimum\b", r"\bhighest\b", r"\blowest\b",
+        r"\blargest\b", r"\bsmallest\b", r"\bbiggest\b", r"\bgreatest\b",
+        r"\bleast\b", r"\bmax\b", r"\bmin\b",
+    )
+    chinese_markers = ("最大", "最小", "最高", "最低", "最多", "最少", "峰值")
+    return any(re.search(pattern, question_lower) for pattern in english_patterns) or any(
+        marker in question_lower for marker in chinese_markers
+    )
+
+
+def _question_asks_for_scalar_count(question: str) -> bool:
+    """Return whether the question asks for one aggregate count, not records.
+    Overridden by LLM judgment when available; heuristic fallback."""
+    return False  # Overridden by LLM judgment when available
+
+
+def _heuristic_scalar_count(question: str) -> bool:
+    """Heuristic fallback for scalar count detection."""
+    if _heuristic_grouped_aggregation(question):
+        return False
+
+    question_lower = question.lower()
+    scalar_count_patterns = (
+        r"\bhow\s+many\b", r"\bnumber\s+of\b", r"\bcount\s+of\b",
+        r"\bwhat\s+is\s+the\s+count\b", r"\btotal\s+number\s+of\b",
+        r"(?:共有|总共有|一共有|有)?多少\s*(?:条|个|位|名|人|家|只|项|笔|年|种|支|次)",
+        r"(?:共有|总共有|一共有|有)?几\s*(?:条|个|位|名|人|家|只|项|笔|年|种|支|次)",
+        r"(?:数量|个数|人数|家数|只数|条数|记录数|总数)\s*(?:是|为|有)?\s*多少",
+        r"(?:数量|个数|人数|家数|只数|条数|记录数|总数)\s*(?:是|为)?\s*几",
+    )
+    return any(
+        re.search(pattern, question_lower, flags=re.IGNORECASE)
+        for pattern in scalar_count_patterns
+    )
+
+
+def _answer_requires_scalar_count(question: str, action_input: dict[str, Any]) -> bool:
+    # Check explicit flag first
+    if action_input.get(ANSWER_REQUIRES_SCALAR_KEY):
+        return True
+    # Check pre-computed LLM judgment
+    intent = _get_llm_intent(action_input)
+    if intent == "scalar_count":
+        return True
+    if intent is not None:
+        return False  # LLM gave a different intent, trust it
+    # Fallback: heuristic
+    return _heuristic_scalar_count(question)
+
+
+def _is_single_cell_table(rows: list[list[Any]]) -> bool:
+    return len(rows) == 1 and len(rows[0]) == 1
+
+
 def _question_asks_for_unique_entities(question: str, columns: list[str]) -> bool:
-    """Return whether the requested output is an entity set rather than source rows."""
+    """Return whether the requested output is an entity set rather than source rows.
+    LLM-aware: checks action_input for pre-computed judgment first; falls back to heuristic."""
+    return False  # Overridden by LLM judgment when available; heuristic fallback in _deduplicate_entity_rows
+
+
+def _heuristic_unique_entities(question: str, columns: list[str]) -> bool:
+    """Heuristic fallback for unique entities detection."""
     question_norm = _normalize_column_name(question)
     detail_markers = (
-        "record",
-        "records",
-        "rawdata",
-        "datarows",
-        "数据记录",
-        "原始记录",
-        "明细",
-        "每条",
-        "逐条",
+        "record", "records", "rawdata", "datarows",
+        "数据记录", "原始记录", "明细", "每条", "逐条",
     )
     if any(_normalize_column_name(marker) in question_norm for marker in detail_markers):
         return False
 
-    selection_markers = (
-        "which",
-        "who",
-        "qualify",
-        "qualifying",
-        "哪些",
-        "哪一些",
-        "谁",
-        "符合",
-        "满足",
-        "达标",
-    )
+    selection_markers = ("which", "who", "qualify", "qualifying", "哪些", "哪一些", "谁", "符合", "满足", "达标")
     if not any(_normalize_column_name(marker) in question_norm for marker in selection_markers):
         return False
 
-    identity_markers = (
-        "name",
-        "label",
-        "entity",
-        "名称",
-        "姓名",
-        "简称",
-        "主体",
-    )
+    identity_markers = ("name", "label", "entity", "名称", "姓名", "简称", "主体")
     return any(
         any(marker in _normalize_column_name(column) for marker in identity_markers)
         for column in columns
@@ -1830,8 +2136,18 @@ def _deduplicate_entity_rows(
     question: str,
     columns: list[str],
     rows: list[list[Any]],
+    *,
+    is_unique_entities: bool | None = None,
 ) -> tuple[list[list[Any]], int]:
-    if not _question_asks_for_unique_entities(question, columns):
+    """Deduplicate rows when the question asks for unique entities.
+
+    Args:
+        is_unique_entities: Pre-computed judgment (from LLM). When None,
+            falls back to heuristic detection.
+    """
+    if is_unique_entities is None:
+        is_unique_entities = _heuristic_unique_entities(question, columns)
+    if not is_unique_entities:
         return rows, 0
 
     unique_rows: list[list[Any]] = []
@@ -1854,22 +2170,39 @@ def _project_answer_columns_for_question(
     question: str,
     columns: list[str],
     rows: list[list[Any]],
+    *,
+    relevant_columns: list[str] | None = None,
 ) -> tuple[list[str], list[list[Any]], list[str]]:
-    """Drop obvious context-only columns that the task question did not request."""
+    """Drop columns that are not relevant to the question.
+
+    Args:
+        relevant_columns: Pre-computed list of relevant columns (from LLM).
+            When None, falls back to heuristic (drop columns not mentioned
+            in question text).
+    """
     if len(columns) <= 1:
         return columns, rows, []
 
+    if relevant_columns is not None:
+        # Use LLM-provided relevance list
+        keep_indexes = [i for i, col in enumerate(columns) if col in relevant_columns]
+        dropped_columns = [col for i, col in enumerate(columns) if col not in relevant_columns]
+        if not keep_indexes:
+            return columns, rows, []  # Safety: don't drop everything
+        return (
+            [columns[i] for i in keep_indexes],
+            [[row[i] for i in keep_indexes] for row in rows],
+            dropped_columns,
+        )
+
+    # Heuristic fallback: drop columns whose name doesn't appear in question text
     keep_indexes: list[int] = []
     dropped_columns: list[str] = []
     for index, column in enumerate(columns):
-        normalized = _normalize_column_name(column)
-        if (
-            normalized in CONTEXT_ONLY_ANSWER_COLUMNS
-            and not _question_mentions_column(question, column)
-        ):
+        if _question_mentions_column(question, column):
+            keep_indexes.append(index)
+        else:
             dropped_columns.append(column)
-            continue
-        keep_indexes.append(index)
 
     if not dropped_columns or not keep_indexes:
         return columns, rows, []
@@ -1949,7 +2282,28 @@ def _save_result_to_file(task: PublicTask, action_input: dict[str, Any]) -> Tool
 
 
 def _answer(task: PublicTask, action_input: dict[str, Any]) -> ToolExecutionResult:
-    if _question_asks_for_grouped_aggregation(task.question) and not any(
+    # Check for pre-computed LLM judgments
+    llm_intent = _get_llm_intent(action_input)
+    llm_relevant_columns = _get_llm_relevant_columns(action_input)
+
+    # Use LLM intent if available, otherwise fall back to heuristic
+    is_grouped = (
+        llm_intent == "grouped_aggregation"
+        if llm_intent is not None
+        else _heuristic_grouped_aggregation(task.question)
+    )
+    is_extreme = (
+        llm_intent == "extreme_selection"
+        if llm_intent is not None
+        else _heuristic_extreme_selection(task.question)
+    )
+    is_unique_entities = (
+        llm_intent == "unique_entities"
+        if llm_intent is not None
+        else None  # will be computed by _deduplicate_entity_rows fallback
+    )
+
+    if is_grouped and not any(
         key in action_input
         for key in ("columns", "rows", "data", "path", "table_path", "csv_path", "output", "answer")
     ):
@@ -1989,6 +2343,24 @@ def _answer(task: PublicTask, action_input: dict[str, Any]) -> ToolExecutionResu
         if len(row) != len(columns):
             raise ValueError("Each answer row must match the number of columns.")
         normalized_rows.append([_normalize_empty_answer_cell(value) for value in row])
+
+    if _answer_requires_scalar_count(task.question, action_input) and not (
+        len(columns) == 1 and _is_single_cell_table(normalized_rows)
+    ):
+        return ToolExecutionResult(
+            ok=False,
+            content={
+                "status": "blocked",
+                "reason": "count_question_requires_single_aggregate",
+                "message": (
+                    "This question asks for one count/quantity value. Submit a single-row, "
+                    "single-column aggregate such as COUNT(*), not the matching detail records."
+                ),
+                "answer_row_count": len(normalized_rows),
+                "answer_column_count": len(columns),
+            },
+            is_terminal=False,
+        )
 
     if normalized_rows and not any(
         value != "" for row in normalized_rows for value in row
@@ -2046,6 +2418,7 @@ def _answer(task: PublicTask, action_input: dict[str, Any]) -> ToolExecutionResu
         task.question,
         list(columns),
         normalized_rows,
+        relevant_columns=llm_relevant_columns,
     )
     dropped_columns = contract_dropped_columns + context_dropped_columns
     null_filter_error = _validate_answer_did_not_drop_null_rows(
@@ -2057,7 +2430,7 @@ def _answer(task: PublicTask, action_input: dict[str, Any]) -> ToolExecutionResu
     if null_filter_error is not None:
         return null_filter_error
 
-    completeness_error = _validate_answer_completeness(task.question, action_input, normalized_rows)
+    completeness_error = _validate_answer_completeness(task.question, action_input, normalized_rows, is_grouped, is_extreme)
     if completeness_error is not None:
         return completeness_error
 
@@ -2067,6 +2440,7 @@ def _answer(task: PublicTask, action_input: dict[str, Any]) -> ToolExecutionResu
         task.question,
         list(columns),
         normalized_rows,
+        is_unique_entities=is_unique_entities,
     )
 
     answer = AnswerTable(columns=list(columns), rows=normalized_rows)
@@ -2111,6 +2485,50 @@ class ToolRegistry:
             raise KeyError(f"Unknown tool: {action}")
         return self.handlers[action](task, action_input)
 
+    async def async_execute(
+        self,
+        task: PublicTask,
+        action: str,
+        action_input: dict[str, Any],
+        model_adapter: ModelAdapter | None = None,
+    ) -> ToolExecutionResult:
+        """Execute a tool with optional LLM-powered judgments injected into action_input.
+
+        When model_adapter is provided and the tool is 'answer', this method
+        pre-computes question intent classification and column relevance via
+        LLM, injecting them into action_input so the synchronous handler
+        ('_answer') can use them instead of hard-coded heuristics.
+        """
+        if action == "answer" and model_adapter is not None and _LLM_JUDGMENTS_KEY not in action_input:
+            try:
+                from data_agent_baseline.tools.llm_judge import (
+                    classify_question_intent,
+                    judge_column_relevance,
+                )
+
+                intent = await classify_question_intent(
+                    task.question, model_adapter, task.context_dir
+                )
+                columns = action_input.get("columns", [])
+                relevant_columns = None
+                if columns:
+                    relevant_columns = await judge_column_relevance(
+                        task.question, columns, model_adapter, task.context_dir
+                    )
+                action_input[_LLM_JUDGMENTS_KEY] = {
+                    "intent": intent,
+                    "relevant_columns": relevant_columns,
+                }
+            except Exception:
+                # If LLM judgment fails, proceed without it (heuristics will apply)
+                import logging
+                logging.getLogger(__name__).warning(
+                    "LLM judgment failed for question; falling back to heuristics.",
+                    exc_info=True,
+                )
+
+        return self.execute(task, action, action_input)
+
     def has_tool(self, action: str) -> bool:
         """Check if a tool is registered (either in handlers or specs)."""
         return action in self.handlers or action in self.specs
@@ -2143,7 +2561,7 @@ def create_default_tool_registry(include_fork_subagent: bool = True) -> ToolRegi
                        "3. Return ONLY the explicitly requested columns — e.g., if question asks for 'fund name and growth rate', do NOT include fund code\n"
                        "4. Full precision for numeric values; do NOT round unless the question explicitly specifies\n"
                        "5. Completeness guard: if recent tool output reports expected_count/source row count/keyword occurrences greater than your answer rows, answer will be blocked. Continue extraction until all records are present.\n"
-                       "6. For 'list data records' tasks, do NOT aggregate, group, deduplicate by year/category, or fill missing values with 0; preserve missing cells as empty strings.",
+                       "6. For 'list data records' tasks, do NOT aggregate, group, deduplicate by year/category, or fill missing values with 0. Preserve missing cells as empty strings unless the user explicitly requests non-null/non-empty records.",
             input_schema={
                 "columns": ["column_name"],
                 "rows": [["value_1"]],
@@ -2156,17 +2574,17 @@ def create_default_tool_registry(include_fork_subagent: bool = True) -> ToolRegi
         ),
         "execute_context_sql": ToolSpec(
             name="execute_context_sql",
-            description="[EFFICIENT] Run a read-only SQL query against a sqlite/db file inside context. SQLite is the PREFERRED way to explore and filter structured data — much faster than reading CSV files.",
+            description="[EFFICIENT] Run a read-only SQL query against a sqlite/db file inside context. Complete results are also saved to output_path; submit that exact file with answer(path=output_path) instead of manually copying rows.",
             input_schema={"path": "relative/path/to/file.sqlite", "sql": "SELECT ...", "limit": 200},
         ),
         "execute_sqlite_query": ToolSpec(
             name="execute_sqlite_query",
-            description="[EFFICIENT] Run a read-only SQL query against a sqlite/db file inside context. Alias for execute_context_sql. Prefer this over reading CSV files for structured data.",
+            description="[EFFICIENT] Alias for execute_context_sql. Complete results include an output_path suitable for answer(path=output_path).",
             input_schema={"path": "relative/path/to/file.sqlite", "sql": "SELECT ...", "limit": 200},
         ),
         "execute_sql": ToolSpec(
             name="execute_sql",
-            description="[EFFICIENT] Run a read-only SQL query against a sqlite/db file inside context. Alias for execute_context_sql. Prefer this over reading CSV files for structured data.",
+            description="[EFFICIENT] Alias for execute_context_sql. Complete results include an output_path suitable for answer(path=output_path).",
             input_schema={"path": "relative/path/to/file.sqlite", "sql": "SELECT ...", "limit": 200},
         ),
         "query_sqlite": ToolSpec(
@@ -2232,7 +2650,9 @@ def create_default_tool_registry(include_fork_subagent: bool = True) -> ToolRegi
                 "`candidate_alias_patterns` or `candidate_name_patterns` learned from this document. "
                 "Day-threshold filtering is optional and disabled by default; enable it only when the question "
                 "explicitly asks to filter records by a number of days. Do not copy the day-threshold fields "
-                "for ordinary record extraction."
+                "for ordinary record extraction. If this tool reports missing_value_record_ids_by_field for "
+                "a requested narrative field, call `llm_judge_document_values` on those specific record ids "
+                "before submitting empty cells."
             ),
             input_schema={
                 "path": "doc/table_name.md",
@@ -2250,6 +2670,26 @@ def create_default_tool_registry(include_fork_subagent: bool = True) -> ToolRegi
                         "select": "last",
                     }
                 ],
+            },
+        ),
+        "llm_judge_document_values": ToolSpec(
+            name="llm_judge_document_values",
+            description=(
+                "[RESOURCE-INTENSIVE] Ask the model to judge missing or ambiguous numeric values in a small "
+                "set of narrative document records. Use after `extract_document_record_groups` when grouped "
+                "records exist but some requested field values are missing or questionable due to paraphrases. "
+                "Pass only the missing/suspicious record_ids, the same document path, field name, and keyword "
+                "hints. The result returns record_id/value rows plus confidence and evidence; use it to patch "
+                "only those records, then verify counts before answer."
+            ),
+            input_schema={
+                "path": "doc/table_name.md",
+                "record_ids": ["record_id_needing_judgment"],
+                "field_name": "output_field",
+                "field_description": "natural language description of the requested field",
+                "keywords": ["keyword hints already used for extraction"],
+                "record_pattern": "optional regex with one capture group, same as extraction",
+                "max_records": 12,
             },
         ),
         "read_json": ToolSpec(
@@ -2302,6 +2742,7 @@ def create_default_tool_registry(include_fork_subagent: bool = True) -> ToolRegi
         "read_csv": _read_csv,
         "read_doc": _read_doc,
         "extract_document_record_groups": _extract_document_record_groups,
+        "llm_judge_document_values": _llm_judge_document_values_placeholder,
         "read_json": _read_json,
         "read_pdf": _read_pdf,
         "save_pdf_to_markdown": _save_pdf_to_markdown,

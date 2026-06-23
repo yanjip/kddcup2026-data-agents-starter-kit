@@ -51,7 +51,7 @@
 - Verify the exact rank/cost/min/max field. Similar fields can mean different concepts, such as fastest-lap rank vs finishing position.
 
 ### Case E: Optional Fields
-- For optional attributes, use LEFT JOIN behavior and preserve missing values as empty strings. Do not drop rows just because the returned value is null.
+- For optional attributes, use LEFT JOIN behavior and preserve missing values as empty strings. Do not drop rows just because the returned value is null, unless the user's question explicitly requests non-null/non-empty records.
 
 ### Case F: Proper Nouns
 - Try exact names first. Do not expand a capitalized event/product/place/person into a generic category unless exact matching fails with evidence.

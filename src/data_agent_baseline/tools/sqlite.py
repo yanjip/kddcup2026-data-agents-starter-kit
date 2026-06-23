@@ -70,8 +70,8 @@ def _check_not_null_filter(sql: str) -> str | None:
     col_name = col_match.group(1) if col_match else "unknown column"
     return (
         f"WARNING: Query uses `{col_name} IS NOT NULL` which filters out rows with null/empty values. "
-        "If the question asks for this column, null records MUST be included as empty strings in the final answer. "
-        "Do NOT drop records with null values."
+        "This is correct only when the user's question explicitly requests non-null/non-empty records. "
+        "Otherwise, preserve null records as empty strings in the final answer."
     )
 
 

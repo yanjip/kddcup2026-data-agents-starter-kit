@@ -5,6 +5,7 @@ import csv
 import json
 import logging
 import os
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -19,8 +20,10 @@ from data_agent_baseline.agents.prompt import (
     build_task_prompt,
 )
 from data_agent_baseline.agents.subagent import ForkRequest, ForkResult, SubAgent, SubAgentConfig
+from data_agent_baseline.tools.filesystem import parse_pdf_to_markdown, resolve_context_path
 from data_agent_baseline.tools.registry import (
     ANSWER_VALIDATION_CONTEXT_KEY,
+    ToolExecutionResult,
     ToolRegistry,
     create_default_tool_registry,
 )
@@ -149,8 +152,207 @@ class OrchestratorAgent:
             return self._answer_review.unavailable(str(exc))
         return self._answer_review.parse(raw)
 
+    @staticmethod
+    def _parse_json_object(raw: str) -> dict[str, Any]:
+        match = re.search(r"```(?:json)?\s*(.*?)\s*```", raw, re.I | re.S)
+        text = match.group(1) if match else raw.strip()
+        payload = json.loads(text)
+        if not isinstance(payload, dict):
+            raise ValueError("model response is not a JSON object")
+        return payload
+
+    @staticmethod
+    def _group_document_records_for_llm(text: str, record_pattern: str) -> dict[str, str]:
+        record_re = re.compile(record_pattern, flags=re.IGNORECASE)
+        text = re.sub(r"(?<!\n)\n(?!\n)", "", text)
+        paragraphs = [part.strip() for part in re.split(r"\n\s*\n+", text) if part.strip()]
+        grouped: dict[str, list[str]] = {}
+        for paragraph in paragraphs:
+            matches = list(record_re.finditer(paragraph))
+            if not matches:
+                continue
+            if len(matches) == 1:
+                match = matches[0]
+                record_id = str(next((group for group in match.groups() if group), match.group(0))).strip()
+                grouped.setdefault(record_id, []).append(paragraph)
+                continue
+            for index, match in enumerate(matches):
+                record_id = str(next((group for group in match.groups() if group), match.group(0))).strip()
+                start = match.start()
+                end = matches[index + 1].start() if index + 1 < len(matches) else len(paragraph)
+                grouped.setdefault(record_id, []).append(paragraph[start:end].strip())
+        return {record_id: "\n".join(parts) for record_id, parts in grouped.items()}
+
+    async def _llm_judge_document_values(
+        self,
+        task: PublicTask,
+        action_input: dict[str, Any],
+    ) -> ToolExecutionResult:
+        path_value = action_input.get("path") or action_input.get("file_path")
+        if not path_value:
+            return ToolExecutionResult(
+                ok=False,
+                content={
+                    "status": "blocked",
+                    "reason": "missing_document_path",
+                    "message": "Provide path or file_path for the source document.",
+                },
+            )
+
+        raw_record_ids = action_input.get("record_ids") or action_input.get("records") or []
+        record_ids = [str(item) for item in raw_record_ids if str(item).strip()]
+        if not record_ids:
+            return ToolExecutionResult(
+                ok=False,
+                content={
+                    "status": "blocked",
+                    "reason": "missing_record_ids",
+                    "message": "Provide the specific record_ids that need LLM value judgment.",
+                },
+            )
+
+        field_name = str(action_input.get("field_name") or action_input.get("name") or "value")
+        keywords = action_input.get("keywords") or []
+        if not isinstance(keywords, list):
+            keywords = [str(keywords)]
+        field_description = str(action_input.get("field_description") or field_name)
+        max_record_chars = int(action_input.get("max_record_chars", 1800))
+        max_records = int(action_input.get("max_records", 12))
+        record_ids = record_ids[:max_records]
+        default_record_pattern = (
+            r"(?:"
+            r"record|entry|case|"
+            r"registered\s+(?:as|under)|identified\s+as|"
+            r"(?:strategic\s+)?(?:unit|asset|portfolio\s+asset)\s+identified\s+as|"
+            r"\b(?:unit|asset)\s+(?=\d)|"
+            r"strategic\s+unit\s+registered\s+as|"
+            r"tracking\s+code|"
+            r"记录|档案|条目"
+            r")\s*([A-Za-z0-9_-]+)"
+        )
+        record_pattern = str(action_input.get("record_pattern") or default_record_pattern)
+
+        try:
+            document_path = resolve_context_path(task, str(path_value))
+            text = (
+                parse_pdf_to_markdown(document_path)
+                if str(document_path).lower().endswith(".pdf")
+                else document_path.read_text(encoding="utf-8", errors="replace")
+            )
+            grouped = self._group_document_records_for_llm(text, record_pattern)
+        except Exception as exc:  # noqa: BLE001
+            return ToolExecutionResult(
+                ok=False,
+                content={
+                    "status": "blocked",
+                    "reason": "document_grouping_failed",
+                    "message": str(exc),
+                },
+            )
+
+        cases = [
+            {
+                "record_id": record_id,
+                "text": grouped.get(record_id, "")[:max_record_chars],
+            }
+            for record_id in record_ids
+        ]
+        missing_cases = [case["record_id"] for case in cases if not case["text"]]
+        prompt = (
+            "You judge numeric field values in narrative source records. "
+            "Use only the provided record text. Do not infer from other records. "
+            "For each record, decide whether the requested field is explicitly present, "
+            "including paraphrases and unit/classifier variants. Return JSON only.\n\n"
+            f"Question:\n{task.question}\n\n"
+            f"Requested field: {field_name}\n"
+            f"Field description: {field_description}\n"
+            f"Keyword hints: {json.dumps(keywords, ensure_ascii=False)}\n\n"
+            f"Records:\n{json.dumps(cases, ensure_ascii=False)}\n\n"
+            "Return an object with key 'judgments'. Each judgment must contain: "
+            "record_id, present (boolean), value (number or empty string), raw_text, "
+            "confidence (0..1), evidence (short quote or paraphrase), reason."
+        )
+        try:
+            raw = await self.model.complete(
+                [
+                    ModelMessage(role="system", content="You are a careful information extraction judge."),
+                    ModelMessage(role="user", content=prompt),
+                ],
+                task.context_dir,
+            )
+            payload = self._parse_json_object(raw)
+        except Exception as exc:  # noqa: BLE001
+            return ToolExecutionResult(
+                ok=False,
+                content={
+                    "status": "unavailable",
+                    "reason": "llm_judgment_failed",
+                    "message": str(exc),
+                },
+            )
+
+        raw_judgments = payload.get("judgments", [])
+        judgments = raw_judgments if isinstance(raw_judgments, list) else []
+        accepted: list[dict[str, Any]] = []
+        rows: list[list[Any]] = []
+        for item in judgments:
+            if not isinstance(item, dict):
+                continue
+            present = bool(item.get("present"))
+            value = item.get("value", "")
+            try:
+                confidence = float(item.get("confidence", 0))
+            except (TypeError, ValueError):
+                confidence = 0.0
+            if present and value not in ("", None) and confidence >= 0.5:
+                record_id = str(item.get("record_id", ""))
+                accepted.append(item)
+                rows.append([record_id, value])
+
+        return ToolExecutionResult(
+            ok=True,
+            content={
+                "status": "judged",
+                "field_name": field_name,
+                "columns": ["record_id", field_name],
+                "rows": rows,
+                "judgments": judgments,
+                "accepted_count": len(accepted),
+                "missing_record_text_ids": missing_cases,
+                "message": (
+                    "Use high-confidence rows to patch only the specified missing values, "
+                    "then re-run answer/extraction checks."
+                ),
+            },
+        )
+
     def _answer_review_evidence(self) -> list[dict[str, Any]]:
         return self._build_answer_validation_context().get("recent_observations", [])
+
+    def _verification_replacement_is_supported(self, replacement: AnswerTable | None) -> bool:
+        """Prevent an advisory review from discarding rows without exact tool evidence."""
+        candidate = self._candidate_answer
+        if candidate is None or replacement is None:
+            return True
+        if len(replacement.rows) >= len(candidate.rows):
+            return True
+
+        for step in reversed(self._state.steps):
+            if not step.ok or step.action not in {
+                "execute_python",
+                "execute_sql",
+                "execute_context_sql",
+                "execute_sqlite_query",
+                "query_sqlite",
+                "read_sqlite",
+            }:
+                continue
+            content = step.observation.get("content") if isinstance(step.observation, dict) else None
+            if not isinstance(content, dict) or content.get("truncated") is True:
+                continue
+            if content.get("columns") == replacement.columns and content.get("rows") == replacement.rows:
+                return True
+        return False
 
     def _combined_steps(self) -> list[OrchestratorStepRecord]:
         all_steps: list[OrchestratorStepRecord] = list(self._state.steps)
@@ -1181,65 +1383,65 @@ Use the information above from the video to help answer the question.
 
                 # Runtime enforcement: hard/extreme tasks MUST use fork_subagent (最多提醒1次)
                 is_hard_or_extreme = task.difficulty.lower() in {"hard", "extreme"}
-                if is_hard_or_extreme and not fork_subagent_used and fork_reminder_count < 2 and step_index >= 3:
-                    fork_reminder_count += 1
-                    logger.warning(f"Hard/extreme task not using fork_subagent at step {step_index}. Injecting mandatory reminder.")
-                    if fork_reminder_count == 0:
-                        forced_reminder = (
-                            "\n\n⚠️ CRITICAL REMINDER: This is a HARD/EXTREME difficulty task. "
-                            "You MUST use fork_subagent to delegate sub-tasks. "
-                            "You have NOT used any subagent yet. "
-                            "Please fork at least one subagent NOW to proceed with parallel processing. "
-                            "Do NOT attempt to solve this entirely by yourself."
-                        )
-                    else:
-                        forced_reminder = (
-                            "\n\n⚠️ CRITICAL REMINDER: This is a HARD/EXTREME difficulty task. "
-                            "You may use fork_subagent to delegate sub-tasks. "
-                            "You have used subagent(s) before. "
-                            "Please fork more subagent to proceed with parallel processing. "
-                            "Do NOT attempt to solve this entirely by yourself."
-                        )
-                    messages.append(ModelMessage(role="user", content=forced_reminder))
+                # if is_hard_or_extreme and not fork_subagent_used and fork_reminder_count < 2 and step_index >= 3:
+                #     fork_reminder_count += 1
+                #     logger.warning(f"Hard/extreme task not using fork_subagent at step {step_index}. Injecting mandatory reminder.")
+                #     if fork_reminder_count == 0:
+                #         forced_reminder = (
+                #             "\n\n⚠️ CRITICAL REMINDER: This is a HARD/EXTREME difficulty task. "
+                #             "You MUST use fork_subagent to delegate sub-tasks. "
+                #             "You have NOT used any subagent yet. "
+                #             "Please fork at least one subagent NOW to proceed with parallel processing. "
+                #             "Do NOT attempt to solve this entirely by yourself."
+                #         )
+                #     else:
+                #         forced_reminder = (
+                #             "\n\n⚠️ CRITICAL REMINDER: This is a HARD/EXTREME difficulty task. "
+                #             "You may use fork_subagent to delegate sub-tasks. "
+                #             "You have used subagent(s) before. "
+                #             "Please fork more subagent to proceed with parallel processing. "
+                #             "Do NOT attempt to solve this entirely by yourself."
+                #         )
+                #     messages.append(ModelMessage(role="user", content=forced_reminder))
 
-                    # Re-generate response with the reminder
-                    raw_response = await self.model.complete(messages, task.context_dir)
-                    try:
-                        model_step = parse_model_step(raw_response)
-                        if model_step.action == "fork_subagent":
-                            fork_subagent_used = True
-                            task_desc = model_step.action_input.get("task_description", "")
-                            task_ctx = model_step.action_input.get("task_context", "")
-                            expected_out = model_step.action_input.get("expected_output", "")
+                #     # Re-generate response with the reminder
+                #     raw_response = await self.model.complete(messages, task.context_dir)
+                #     try:
+                #         model_step = parse_model_step(raw_response)
+                #         if model_step.action == "fork_subagent":
+                #             fork_subagent_used = True
+                #             task_desc = model_step.action_input.get("task_description", "")
+                #             task_ctx = model_step.action_input.get("task_context", "")
+                #             expected_out = model_step.action_input.get("expected_output", "")
 
-                            fork_request = ForkRequest(
-                                task_description=task_desc,
-                                task_context=task_ctx,
-                                expected_output=expected_out
-                            )
-                            self._pending_subagent_requests.append(fork_request)
-                            logger.info(f"Queued subagent request after reminder: {task_desc[:50]}...")
+                #             fork_request = ForkRequest(
+                #                 task_description=task_desc,
+                #                 task_context=task_ctx,
+                #                 expected_output=expected_out
+                #             )
+                #             self._pending_subagent_requests.append(fork_request)
+                #             logger.info(f"Queued subagent request after reminder: {task_desc[:50]}...")
 
-                            observation = {
-                                "ok": True,
-                                "tool": "fork_subagent",
-                                "status": "queued",
-                                "message": f"Subagent request queued. Total pending: {len(self._pending_subagent_requests)}",
-                            }
+                #             observation = {
+                #                 "ok": True,
+                #                 "tool": "fork_subagent",
+                #                 "status": "queued",
+                #                 "message": f"Subagent request queued. Total pending: {len(self._pending_subagent_requests)}",
+                #             }
 
-                            step_record = OrchestratorStepRecord(
-                                step_index=step_index,
-                                thought=model_step.thought,
-                                action=model_step.action,
-                                action_input=model_step.action_input,
-                                raw_response=raw_response,
-                                observation=observation,
-                                ok=True,
-                            )
-                            self._record_step(step_record)
-                            continue
-                    except Exception as e:
-                        logger.error(f"Failed to parse model response after reminder: {e}")
+                #             step_record = OrchestratorStepRecord(
+                #                 step_index=step_index,
+                #                 thought=model_step.thought,
+                #                 action=model_step.action,
+                #                 action_input=model_step.action_input,
+                #                 raw_response=raw_response,
+                #                 observation=observation,
+                #                 ok=True,
+                #             )
+                #             self._record_step(step_record)
+                #             continue
+                #     except Exception as e:
+                #         logger.error(f"Failed to parse model response after reminder: {e}")
 
                 # 如果有待执行的 subagent 请求，先并行执行它们
                 if self._pending_subagent_requests and model_step.action != "fork_subagent":
@@ -1315,12 +1517,56 @@ Use the information above from the video to help answer the question.
                     continue
 
                 self._record_repeated_action(model_step.action, model_step.action_input)
-                tool_result = self.tools.execute(task, model_step.action, tool_action_input)
+                if model_step.action == "llm_judge_document_values":
+                    tool_result = await self._llm_judge_document_values(task, tool_action_input)
+                    if self._verification_active and tool_result.ok:
+                        self._verification_tool_checks += 1
+                else:
+                    tool_result = await self.tools.async_execute(
+                        task, model_step.action, tool_action_input,
+                        model_adapter=self.model,
+                    )
                 observation = {
                     "ok": tool_result.ok,
                     "tool": model_step.action,
                     "content": tool_result.content,
                 }
+
+                if (
+                    tool_result.is_terminal
+                    and self._answer_reviewed
+                    and not self._verification_replacement_is_supported(tool_result.answer)
+                ):
+                    observation = {
+                        "ok": False,
+                        "tool": model_step.action,
+                        "content": {
+                            "status": "blocked",
+                            "reason": "verification_answer_regressed_without_exact_evidence",
+                            "message": (
+                                "The reviewed answer drops rows from the validated candidate, but no "
+                                "successful complete tool result exactly supports the smaller table. "
+                                "Keep the original candidate or run one exact query that returns the "
+                                "complete corrected answer. Video examples are not a database row count."
+                            ),
+                        },
+                    }
+                    self._record_step(
+                        OrchestratorStepRecord(
+                            step_index=step_index,
+                            thought=model_step.thought,
+                            action=model_step.action,
+                            action_input=model_step.action_input,
+                            raw_response=raw_response,
+                            observation=observation,
+                            ok=False,
+                        )
+                    )
+                    self._pending_runtime_hints.append(
+                        "ANSWER REGRESSION GUARD: the smaller reviewed answer lacked exact tool evidence. "
+                        "Submit the original complete candidate; do not use the video example count."
+                    )
+                    continue
 
                 # The first structurally valid terminal answer becomes a candidate.
                 # Review happens exactly once; it never recursively reviews the

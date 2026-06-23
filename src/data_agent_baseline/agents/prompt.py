@@ -47,7 +47,7 @@ CORE_PROMPT = """
 5. If a tool call fails, read the error and fix the input format or switch strategy. If the same code/tool fails twice, the third attempt MUST use a different approach.
 6. For relationship counts, use `DISTINCT` or Python `set()` to avoid double-counting.
 7. If the task expects one value or a small result set, verify your output is not returning too many rows.
-8. CRITICAL - Null/empty value handling: Keep empty/null values as empty strings in the final answer. Never use `WHERE column IS NOT NULL` in SQL queries to filter out null values — this silently drops records and produces an incomplete answer. Never substitute missing values with data from another column, and never drop a requested record just because one returned value is null/empty.
+8. CRITICAL - Null/empty value handling: By default, keep empty/null values as empty strings in the final answer. Do not use `WHERE column IS NOT NULL` unless the user's question explicitly requests non-null/non-empty records. An explicit result-set filter from the user takes precedence over null preservation. Never substitute missing values with data from another column.
 9. All file paths are relative to the task context directory. Use exact paths from `list_context`; do not add a `context/` prefix.
 10. Once you have uniquely identified the needed record/entity set and computed the requested final value/table, call `answer` immediately. Do not keep searching for fields the question did not request.
 11. If a later broad search or fragile regex contradicts an earlier precise lookup, return to the precise evidence instead of overwriting it.
@@ -65,6 +65,7 @@ CORE_PROMPT = """
     e. NEVER submit an empty answer just because the SQLite table is missing — the data exists somewhere in the context, you must find it
     f. If a document contains the data in narrative form, write Python code to parse and extract it systematically
 14. Treat files in canonical data folders (`db/`, `csv/`, `json/`, `doc/`, and `knowledge.md`) as source data. Do not use root-level files with result-like names such as `*_result.csv`, `*_results.csv`, or `*_records.csv` as authoritative source data; they may be generated intermediates from prior runs.
+15. Preserve the source grain unless the question explicitly requests aggregation. A superlative such as "highest fee", "largest value", or "lowest expense" means rank the metric values at their native row grain. Do not invent `SUM`, `AVG`, `COUNT`, or cross-period/company aggregation merely because the requested output is an entity name. Aggregate only when the question says total, sum, overall, combined, cumulative, average, count, or equivalent wording, or when `knowledge.md` explicitly defines the metric as an aggregate. If a direct ranking and an invented aggregation disagree, keep the direct ranking.
 """.strip()
 
 
@@ -418,7 +419,8 @@ SQL_PROMPT = """
 3. Prefer SQL for joins/aggregation when tables are in a database, then optionally verify with pandas/raw Python.
 4. Use GROUP BY/HAVING for entity-level conditions over multiple rows.
 5. Use LEFT JOIN for optional attributes that must still appear in list/show answers.
-6. CRITICAL - Null preservation: Do NOT use `WHERE requested_field IS NOT NULL` on the final answer column. If a requested metric field is NULL for a qualifying record, keep the row and output an empty string. Only filter NULL on filter/join key columns, never on the answer value column itself.
+6. CRITICAL - Null preservation: Do NOT use `WHERE requested_field IS NOT NULL` on the final answer column unless the user's question explicitly requests non-null/non-empty records. Otherwise, if a requested metric field is NULL for a qualifying record, keep the row and output an empty string. Explicit user filtering semantics take precedence over this default.
+7. CRITICAL - Ranking grain: For "highest/lowest/largest/smallest metric" questions, use `ORDER BY metric ... LIMIT ...` at the table's native grain. Do not use `SUM(metric)`, `AVG(metric)`, or `COUNT(metric)` grouped by the requested entity unless the question or `knowledge.md` explicitly asks for that aggregation.
 """.strip()
 
 

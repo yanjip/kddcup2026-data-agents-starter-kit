@@ -400,7 +400,10 @@ Use the information above from the video to help answer the question.
                     continue
                 
                 # Handle regular tools
-                tool_result = self.tools.execute(task, model_step.action, model_step.action_input)
+                tool_result = await self.tools.async_execute(
+                    task, model_step.action, model_step.action_input,
+                    model_adapter=self.model,
+                )
                 observation = {
                     "ok": tool_result.ok,
                     "tool": model_step.action,
